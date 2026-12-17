@@ -45,10 +45,29 @@ class BookImporter(private val context: Context, private val repo: BookRepositor
 
     private suspend fun importBookInternal(uri: Uri, name: String): Result {
         val booksDir = File(context.filesDir, "books").apply { mkdirs() }
+        val expected = reportedSize(uri)
+        if (expected != null && expected > 0) {
+            val free = booksDir.usableSpace
+            if (free in 1 until expected + 20L * 1024 * 1024) {
+                return Result.Failed(name, EpubParser.notEnoughSpace(expected, free, "add this book").message!!)
+            }
+        }
         val tmp = File(booksDir, "import-${UUID.randomUUID()}.tmp")
+        return try {
+            importCopied(uri, name, booksDir, tmp, expected)
+        } catch (e: Exception) {
+            tmp.delete() // never keep a half-copied file
+            if (EpubParser.isOutOfSpace(e)) {
+                Result.Failed(name, "Not enough free storage to add this book. Free some space and try again.")
+            } else {
+                throw e
+            }
+        }
+    }
+
+    private suspend fun importCopied(uri: Uri, name: String, booksDir: File, tmp: File, expected: Long?): Result {
         val digest = MessageDigest.getInstance("SHA-256")
         val size = copyWithDigest(uri, tmp, digest) ?: return Result.Failed(name, "Can't open file")
-        val expected = reportedSize(uri)
         if (expected != null && expected > 0 && size < expected) {
             tmp.delete()
             return Result.Failed(name, "The file didn't copy completely ($size of $expected bytes). Please try again.")
@@ -67,7 +86,12 @@ class BookImporter(private val context: Context, private val repo: BookRepositor
         val key = UUID.randomUUID().toString()
         val dest = File(booksDir, "$key.${format.name.lowercase()}")
         if (!tmp.renameTo(dest)) {
-            tmp.copyTo(dest, overwrite = true)
+            try {
+                tmp.copyTo(dest, overwrite = true)
+            } catch (e: Exception) {
+                dest.delete()
+                throw e
+            }
             tmp.delete()
         }
         val coverFile = File(coversDir(), "$key.jpg")
@@ -96,7 +120,13 @@ class BookImporter(private val context: Context, private val repo: BookRepositor
             BookFormat.AUDIO -> Unit
         }
 
-        val id = repo.insertBook(title, author, format, dest.path, cover, size, hash)
+        val id = try {
+            repo.insertBook(title, author, format, dest.path, cover, size, hash)
+        } catch (e: Exception) {
+            dest.delete()
+            coverFile.delete()
+            throw e
+        }
         return Result.Imported(id, title)
     }
 

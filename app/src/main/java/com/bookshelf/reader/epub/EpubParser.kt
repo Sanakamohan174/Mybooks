@@ -13,6 +13,28 @@ import java.util.zip.ZipInputStream
 /** Minimal, dependency-free EPUB 2/3 reader: container, OPF, spine, cover and table of contents. */
 object EpubParser {
 
+    /** Thrown when the phone runs out of storage, so the user sees that instead of a zip error. */
+    class NotEnoughSpaceException(message: String) : IOException(message)
+
+    private const val MB = 1024L * 1024L
+    private const val MAX_COVER_BYTES = 32L * MB
+
+    /** True if [e] (or anything it wraps) is the system's "no space left on device" error. */
+    fun isOutOfSpace(e: Throwable?): Boolean {
+        var t = e
+        while (t != null) {
+            if (t is NotEnoughSpaceException) return true
+            val m = t.message ?: ""
+            if ("ENOSPC" in m || "No space left" in m) return true
+            t = t.cause
+        }
+        return false
+    }
+
+    fun notEnoughSpace(neededBytes: Long, freeBytes: Long, what: String) = NotEnoughSpaceException(
+        "Not enough free storage to $what. It needs about ${neededBytes / MB + 1} MB and ${freeBytes / MB} MB is free."
+    )
+
     data class ManifestItem(val id: String, val path: String, val mediaType: String, val properties: String)
 
     data class EpubPackage(
@@ -69,22 +91,32 @@ object EpubParser {
         }.getOrNull()
         if (viaZip != null) return viaZip
 
-        val small = streamRead(epub) { it == "META-INF/container.xml" || it.endsWith(".opf", ignoreCase = true) }
+        val small = streamRead(epub, 16L * MB) { it == "META-INF/container.xml" || it.endsWith(".opf", ignoreCase = true) }
         val opfPath = small["META-INF/container.xml"]
             ?.let { bytes -> runCatching { bytes.inputStream().use { parseContainer(it) } }.getOrNull() }
             ?.takeIf { it in small }
             ?: small.keys.firstOrNull { it.endsWith(".opf", ignoreCase = true) }
             ?: throw IOException("This EPUB is damaged: its table of contents file can't be read.")
         val pkg = small.getValue(opfPath).inputStream().use { parseOpf(it, opfPath) }
-        val cover = pkg.coverPath?.let { path -> streamRead(epub) { it == path }[path] }
+        val cover = pkg.coverPath?.let { path -> streamRead(epub, MAX_COVER_BYTES) { it == path }[path] }
         return pkg to cover
     }
 
     /** Reads matching entries by streaming the local headers. Entries that fail to inflate are left out. */
-    private fun streamRead(epub: File, want: (String) -> Boolean): Map<String, ByteArray> {
+    private fun streamRead(epub: File, maxBytes: Long, want: (String) -> Boolean): Map<String, ByteArray> {
         val result = LinkedHashMap<String, ByteArray>()
         forEachStreamEntry(epub, want) { name, input ->
-            result[name] = input.readBytes()
+            val buf = java.io.ByteArrayOutputStream()
+            val chunk = ByteArray(64 * 1024)
+            var total = 0L
+            while (true) {
+                val n = input.read(chunk)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) return@forEachStreamEntry false // too big to hold in memory; leave it out
+                buf.write(chunk, 0, n)
+            }
+            result[name] = buf.toByteArray()
             true
         }
         return result
@@ -108,11 +140,13 @@ object EpubParser {
                     try {
                         handle(entry.name, zis)
                     } catch (e: Exception) {
+                        if (isOutOfSpace(e)) throw e
                         // Damaged entry: skip it and try the next one.
                     }
                 }
             }
         } catch (e: Exception) {
+            if (isOutOfSpace(e)) throw e
             // Can't read the file as a stream at all; the caller decides what's missing.
         }
     }
@@ -221,7 +255,10 @@ object EpubParser {
     }
 
     fun readCover(zip: ZipFile, pkg: EpubPackage): ByteArray? =
-        pkg.coverPath?.let { path -> zip.getEntry(path)?.let { e -> zip.getInputStream(e).use { it.readBytes() } } }
+        pkg.coverPath?.let { path ->
+            zip.getEntry(path)?.takeIf { it.size <= MAX_COVER_BYTES }
+                ?.let { e -> zip.getInputStream(e).use { it.readBytes() } }
+        }
 
     /**
      * Unpacks the book so the WebView can load chapters, images and stylesheets directly.
@@ -236,6 +273,10 @@ object EpubParser {
         var needStream = false
         try {
             ZipFile(epub).use { zip ->
+                // The unpacked book needs about the sum of the entry sizes; check before writing anything.
+                val needed = zip.entries().asSequence().sumOf { if (it.size > 0) it.size else 0L } + 20 * MB
+                val free = dest.usableSpace
+                if (free in 1 until needed) throw notEnoughSpace(needed, free, "open this book")
                 for (entry in zip.entries()) {
                     val out = target(entry.name) ?: continue
                     if (entry.isDirectory) {
@@ -247,16 +288,21 @@ object EpubParser {
                         zip.getInputStream(entry).use { input -> out.outputStream().use { input.copyTo(it) } }
                     } catch (e: Exception) {
                         out.delete()
+                        if (isOutOfSpace(e)) throw e
                         needStream = true
                     }
                 }
             }
         } catch (e: Exception) {
+            if (isOutOfSpace(e)) {
+                dest.deleteRecursively()
+                throw if (e is NotEnoughSpaceException) e else notEnoughSpace(epub.length(), dest.usableSpace, "open this book")
+            }
             // ZipFile couldn't open the file or list its entries; read everything by streaming instead.
             needStream = true
         }
 
-        if (needStream) {
+        if (needStream) try {
             forEachStreamEntry(epub, { name -> target(name)?.isFile == false }) { name, input ->
                 val out = target(name) ?: return@forEachStreamEntry false
                 out.parentFile?.mkdirs()
@@ -265,10 +311,13 @@ object EpubParser {
                     true
                 } catch (e: Exception) {
                     // Keep what was readable of a chapter; drop partial pictures, fonts and the like.
-                    if (!(isTextDocument(name) && out.length() > 0)) out.delete()
+                    if (isOutOfSpace(e) || !(isTextDocument(name) && out.length() > 0)) out.delete()
                     throw e
                 }
             }
+        } catch (e: Exception) {
+            dest.deleteRecursively()
+            throw if (e is NotEnoughSpaceException) e else notEnoughSpace(epub.length(), dest.usableSpace, "open this book")
         }
         File(dest, ".complete").writeText("2")
     }
