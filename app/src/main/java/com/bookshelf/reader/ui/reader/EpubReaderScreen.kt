@@ -9,6 +9,7 @@ import android.view.View
 import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
+import android.webkit.WebSettings
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -232,8 +233,18 @@ private class EpubController(
         wv.settings.builtInZoomControls = fixed
         wv.settings.displayZoomControls = false
         wv.alpha = 0f
+        val token = ++loadToken
         wv.loadUrl(urlFor(currentIndex))
+        // The page is shown when it reports ready. Never leave it invisible if that signal doesn't come.
+        wv.postDelayed({
+            if (token == loadToken && webView === wv && wv.alpha < 1f) {
+                addLog("no ready signal after 2.5s; showing the page anyway")
+                wv.alpha = 1f
+            }
+        }, 2500)
     }
+
+    private var loadToken = 0
 
     fun js(code: String) {
         webView?.evaluateJavascript(code, null)
@@ -357,7 +368,7 @@ document.addEventListener('touchend',function(e){if(!down)return;down=false;if(m
 })();
 """
 
-private const val SCROLL_JS = """
+internal const val SCROLL_JS = """
 (function(){
 if(window.__S)return;window.__S=true;var t=null;
 window.addEventListener('scroll',function(){if(t)return;t=setTimeout(function(){t=null;
@@ -395,7 +406,10 @@ private class ReaderBridge(private val c: EpubController) {
 
     @JavascriptInterface
     fun onReady() {
-        main.post { c.webView?.animate()?.alpha(1f)?.setDuration(120)?.start() }
+        main.post {
+            c.addLog("page ready, showing it")
+            c.webView?.animate()?.alpha(1f)?.setDuration(120)?.start()
+        }
     }
 }
 
@@ -676,6 +690,7 @@ private fun EpubReaderContent(vm: AppViewModel, book: Book, s: EpubState) {
                     settings.setSupportZoom(false)
                     settings.builtInZoomControls = false
                     settings.textZoom = zoom
+                    disableForcedDarkening(this)
                     isHorizontalScrollBarEnabled = false
                     isVerticalScrollBarEnabled = !paged
                     overScrollMode = View.OVER_SCROLL_NEVER
@@ -804,7 +819,7 @@ private fun EpubReaderContent(vm: AppViewModel, book: Book, s: EpubState) {
         DisplaySettingsSheet(vm, onDismiss = { showSettings = false })
     }
     if (showDebug) {
-        DebugInfoDialog(book, s, controller, chapter, onDismiss = { showDebug = false })
+        DebugInfoDialog(book, s, controller, chapter, bg.toArgb(), onDismiss = { showDebug = false })
     }
     if (showBookmarks) {
         BookmarksSheet(
@@ -968,6 +983,52 @@ out.bodyHtmlStart=b?b.innerHTML.slice(0,500):'';
 return JSON.stringify(out);}catch(err){return JSON.stringify({snapshotError:String(err)});}})()
 """
 
+/**
+ * The reader draws its own themes, so the system must not recolour the page. Phones in dark mode can
+ * otherwise darken backgrounds or lighten text in the WebView, which can leave text the same colour as the page.
+ */
+@Suppress("DEPRECATION")
+private fun disableForcedDarkening(wv: WebView) {
+    if (android.os.Build.VERSION.SDK_INT >= 29) wv.isForceDarkAllowed = false
+    if (android.os.Build.VERSION.SDK_INT >= 33) {
+        runCatching { wv.settings.isAlgorithmicDarkeningAllowed = false }
+    } else if (android.os.Build.VERSION.SDK_INT >= 29) {
+        runCatching { wv.settings.forceDark = WebSettings.FORCE_DARK_OFF }
+    }
+}
+
+/** What the WebView view itself is doing, and how much of what it actually draws differs from the page colour. */
+@Suppress("DEPRECATION")
+private fun webViewState(wv: WebView?, bg: Int): String = buildString {
+    if (wv == null) { append("(no WebView)\n"); return@buildString }
+    fun line(k: String, v: Any?) = append(k).append(": ").append(v).append('\n')
+    line("View", "${wv.width}x${wv.height} px, alpha ${wv.alpha}, visibility ${wv.visibility}, shown ${wv.isShown}, attached ${wv.isAttachedToWindow}")
+    line("Night mode", (wv.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES)
+    if (android.os.Build.VERSION.SDK_INT >= 29) line("Force dark allowed (view)", wv.isForceDarkAllowed)
+    if (android.os.Build.VERSION.SDK_INT >= 33) line("Algorithmic darkening", runCatching { wv.settings.isAlgorithmicDarkeningAllowed }.getOrNull())
+    else if (android.os.Build.VERSION.SDK_INT >= 29) line("WebView force dark", runCatching { wv.settings.forceDark }.getOrNull())
+    line("Text zoom", wv.settings.textZoom)
+    line("Hardware accelerated", wv.isHardwareAccelerated)
+    val drawn = runCatching {
+        val w = (wv.width / 3).coerceAtLeast(1)
+        val h = (wv.height / 3).coerceAtLeast(1)
+        val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(bmp)
+        canvas.scale(w.toFloat() / wv.width, h.toFloat() / wv.height)
+        canvas.translate(-wv.scrollX.toFloat(), -wv.scrollY.toFloat())
+        wv.draw(canvas)
+        val px = IntArray(w * h)
+        bmp.getPixels(px, 0, w, 0, 0, w, h)
+        bmp.recycle()
+        fun near(a: Int, b: Int) = Math.abs(((a shr 16) and 255) - ((b shr 16) and 255)) < 24 &&
+            Math.abs(((a shr 8) and 255) - ((b shr 8) and 255)) < 24 && Math.abs((a and 255) - (b and 255)) < 24
+        val bgCount = px.count { near(it, bg) }
+        val first = px.firstOrNull() ?: 0
+        "${100 - bgCount * 100 / px.size}% of pixels differ from the page colour (top-left pixel #${Integer.toHexString(first)})"
+    }.getOrElse { "couldn't capture: $it" }
+    line("Drawn page", drawn)
+}
+
 private suspend fun pageSnapshot(wv: WebView?): String {
     if (wv == null) return "(no page open)"
     val raw = kotlinx.coroutines.withTimeoutOrNull(4000) {
@@ -986,6 +1047,7 @@ private fun buildDebugInfo(
     c: EpubController,
     chapter: Int,
     snapshot: String,
+    viewState: String,
 ): String = buildString {
     fun line(k: String, v: Any?) = append(k).append(": ").append(v).append('\n')
     append("=== BookShelf EPUB debug info ===\n")
@@ -1053,6 +1115,7 @@ private fun buildDebugInfo(
     }
 
     append("\n--- What the page rendered ---\n").append(snapshot).append('\n')
+    append("\n--- The WebView on screen ---\n").append(viewState)
 
     append("\n--- Console, errors and requests (newest last) ---\n")
     val lines = c.logLines()
@@ -1060,14 +1123,15 @@ private fun buildDebugInfo(
 }
 
 @Composable
-private fun DebugInfoDialog(book: Book, s: EpubState, c: EpubController, chapter: Int, onDismiss: () -> Unit) {
+private fun DebugInfoDialog(book: Book, s: EpubState, c: EpubController, chapter: Int, bgColor: Int, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var info by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
         val snapshot = runCatching { pageSnapshot(c.webView) }.getOrElse { "snapshot failed: $it" }
+        val viewState = runCatching { webViewState(c.webView, bgColor) }.getOrElse { "view state failed: $it\n" }
         info = withContext(Dispatchers.IO) {
-            runCatching { buildDebugInfo(context, book, s, c, chapter, snapshot) }
+            runCatching { buildDebugInfo(context, book, s, c, chapter, snapshot, viewState) }
                 .getOrElse { "Couldn't build debug info: $it\n\n$snapshot" }
         }
     }

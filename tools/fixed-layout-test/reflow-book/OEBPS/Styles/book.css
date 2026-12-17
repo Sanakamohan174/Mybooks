@@ -1,0 +1,11 @@
+body, div, p, ol, li, span { margin: 0; padding: 0; }
+div { box-sizing: border-box; }
+.galley { font-family: serif; margin: 0 0.5em; text-align: justify; }
+p { text-indent: 0; }
+p+p { text-indent: 1.3em; }
+.smallcaps { font-variant: small-caps; }
+div.Drama { font-size: 0.9em; }
+div.Drama p { text-indent: -2em !important; margin: 0 0 0.5em 2em !important; }
+div.Drama p.direction { font-style: italic; text-indent: 0 !important; margin: 0.5em 0 0 0 !important; }
+div.Drama p.speaker { text-align: center !important; margin: 0.5em 0 0 0 !important; text-indent: 0 !important; }
+.title-block h1 { font-size: 1.6em; font-weight: normal; line-height: 1.2em; text-align: center; }

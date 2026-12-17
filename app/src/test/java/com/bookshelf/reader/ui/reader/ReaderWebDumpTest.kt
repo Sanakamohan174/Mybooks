@@ -17,6 +17,8 @@ class ReaderWebDumpTest {
         File(dir, "paged-style.js").writeText(styleJs(css))
         File(dir, "paged.js").writeText(PAGED_JS)
         File(dir, "fixed.js").writeText(FIXED_JS)
+        File(dir, "scroll-style.js").writeText(styleJs(buildCss(ReaderTheme.LIGHT, ReaderFont.PUBLISHER, 1.5f, 22, paged = false)))
+        File(dir, "scroll.js").writeText(SCROLL_JS)
         println("Reader web assets written to ${dir.absolutePath}")
     }
 }
