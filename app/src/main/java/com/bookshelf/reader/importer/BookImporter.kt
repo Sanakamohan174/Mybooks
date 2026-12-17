@@ -1,0 +1,324 @@
+package com.bookshelf.reader.importer
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
+import com.bookshelf.reader.data.BookFormat
+import com.bookshelf.reader.data.BookRepository
+import com.bookshelf.reader.data.Track
+import com.bookshelf.reader.epub.EpubParser
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.security.MessageDigest
+import java.util.UUID
+import java.util.zip.ZipFile
+
+class BookImporter(private val context: Context, private val repo: BookRepository) {
+
+    sealed interface Result {
+        data class Imported(val id: Long, val title: String) : Result
+        data class Duplicate(val id: Long) : Result
+        data class Failed(val name: String, val reason: String) : Result
+    }
+
+    private val audioExtensions = setOf("mp3", "m4a", "m4b", "aac", "ogg", "oga", "opus", "flac", "wav", "wma", "amr", "3gp", "mka", "webm")
+
+    // ---------------------------------------------------------------- PDF / EPUB
+
+    suspend fun importBook(uri: Uri): Result = withContext(Dispatchers.IO) {
+        val name = displayName(uri) ?: uri.lastPathSegment ?: "Untitled"
+        try {
+            importBookInternal(uri, name)
+        } catch (e: Exception) {
+            Result.Failed(name, e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    private suspend fun importBookInternal(uri: Uri, name: String): Result {
+        val booksDir = File(context.filesDir, "books").apply { mkdirs() }
+        val tmp = File(booksDir, "import-${UUID.randomUUID()}.tmp")
+        val digest = MessageDigest.getInstance("SHA-256")
+        val size = copyWithDigest(uri, tmp, digest) ?: return Result.Failed(name, "Can't open file")
+        val hash = digest.hex()
+
+        repo.findByHash(hash)?.let {
+            tmp.delete()
+            return Result.Duplicate(it)
+        }
+        val format = detectFormat(tmp) ?: run {
+            tmp.delete()
+            return Result.Failed(name, "Not a PDF or EPUB file")
+        }
+
+        val key = UUID.randomUUID().toString()
+        val dest = File(booksDir, "$key.${format.name.lowercase()}")
+        if (!tmp.renameTo(dest)) {
+            tmp.copyTo(dest, overwrite = true)
+            tmp.delete()
+        }
+        val coverFile = File(coversDir(), "$key.jpg")
+        var title = name.substringBeforeLast('.').replace('_', ' ').trim().ifEmpty { "Untitled" }
+        var author = ""
+        var cover: String? = null
+
+        when (format) {
+            BookFormat.PDF -> if (renderPdfCover(dest, coverFile)) cover = coverFile.path
+            BookFormat.EPUB -> runCatching {
+                ZipFile(dest).use { zip ->
+                    val pkg = EpubParser.readPackage(zip)
+                    pkg.title?.let { title = it }
+                    pkg.author?.let { author = it }
+                    val bytes = EpubParser.readCover(zip, pkg)
+                    if (bytes != null && saveCover(bytes, coverFile)) cover = coverFile.path
+                }
+            }
+            BookFormat.AUDIO -> Unit
+        }
+
+        val id = repo.insertBook(title, author, format, dest.path, cover, size, hash)
+        return Result.Imported(id, title)
+    }
+
+    // ---------------------------------------------------------------- Audiobooks
+
+    /** All the given files become ONE audiobook, played in natural filename order. */
+    suspend fun importAudiobook(uris: List<Uri>, folderName: String? = null): Result = withContext(Dispatchers.IO) {
+        val label = folderName ?: "Audiobook"
+        try {
+            importAudiobookInternal(uris, folderName)
+        } catch (e: Exception) {
+            Result.Failed(label, e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    /** Imports every audio file directly inside a folder picked with the system folder picker. */
+    suspend fun importAudioFolder(treeUri: Uri): Result = withContext(Dispatchers.IO) {
+        try {
+            val resolver = context.contentResolver
+            val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val folderName = resolver.query(
+                DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId),
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null
+            )?.use { if (it.moveToFirst()) it.getString(0) else null }
+
+            val children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId)
+            val files = mutableListOf<Uri>()
+            resolver.query(
+                children,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                ),
+                null, null, null
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    val docId = c.getString(0)
+                    val n = c.getString(1) ?: ""
+                    val mime = c.getString(2) ?: ""
+                    if (mime.startsWith("audio/") || n.substringAfterLast('.', "").lowercase() in audioExtensions) {
+                        files.add(DocumentsContract.buildDocumentUriUsingTree(treeUri, docId))
+                    }
+                }
+            }
+            if (files.isEmpty()) return@withContext Result.Failed(folderName ?: "Folder", "No audio files in this folder")
+            importAudiobookInternal(files, folderName)
+        } catch (e: Exception) {
+            Result.Failed("Folder", e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    private suspend fun importAudiobookInternal(uris: List<Uri>, folderName: String?): Result {
+        if (uris.isEmpty()) return Result.Failed(folderName ?: "Audiobook", "No files selected")
+        val named = uris.map { it to (displayName(it) ?: it.lastPathSegment ?: "track") }
+            .sortedWith { a, b -> naturalCompare(a.second, b.second) }
+
+        val key = UUID.randomUUID().toString()
+        val dir = File(File(context.filesDir, "audio"), key).apply { mkdirs() }
+        val digest = MessageDigest.getInstance("SHA-256")
+        var totalSize = 0L
+        val copied = mutableListOf<Pair<File, String>>()
+        named.forEachIndexed { i, (uri, name) ->
+            val safe = name.replace(Regex("[^A-Za-z0-9._ -]"), "_").take(80)
+            val out = File(dir, "%04d_%s".format(i, safe))
+            val size = copyWithDigest(uri, out, digest)
+            if (size != null) {
+                totalSize += size
+                copied.add(out to name)
+            }
+        }
+        val hash = "audio:" + digest.hex()
+        repo.findByHash(hash)?.let {
+            dir.deleteRecursively()
+            return Result.Duplicate(it)
+        }
+
+        var album: String? = null
+        var artist: String? = null
+        var picture: ByteArray? = null
+        val tracks = mutableListOf<Track>()
+        for ((file, originalName) in copied) {
+            val mmr = MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(file.path)
+                val duration = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                if (duration <= 0L && mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == null) {
+                    file.delete()
+                    continue
+                }
+                if (album == null) album = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)?.trim()?.ifEmpty { null }
+                if (artist == null) {
+                    artist = (mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)
+                        ?: mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                        ?: mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_AUTHOR))?.trim()?.ifEmpty { null }
+                }
+                if (picture == null) picture = mmr.embeddedPicture
+                val trackTitle = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)?.trim()?.ifEmpty { null }
+                    ?: originalName.substringBeforeLast('.')
+                tracks.add(Track(0, tracks.size, file.path, trackTitle, duration))
+            } catch (e: Exception) {
+                file.delete()
+            } finally {
+                runCatching { mmr.release() }
+            }
+        }
+        if (tracks.isEmpty()) {
+            dir.deleteRecursively()
+            return Result.Failed(folderName ?: named.first().second, "No playable audio found")
+        }
+
+        val title = album
+            ?: folderName
+            ?: if (tracks.size == 1) named.first().second.substringBeforeLast('.') else tracks.first().title
+        var cover: String? = null
+        val coverFile = File(coversDir(), "$key.jpg")
+        picture?.let { if (saveCover(it, coverFile)) cover = coverFile.path }
+
+        val id = repo.insertBook(
+            title = title,
+            author = artist ?: "",
+            format = BookFormat.AUDIO,
+            filePath = dir.path,
+            coverPath = cover,
+            sizeBytes = totalSize,
+            hash = hash,
+            durationMs = tracks.sumOf { it.durationMs },
+            tracks = tracks,
+        )
+        return Result.Imported(id, title)
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private fun coversDir() = File(context.filesDir, "covers").apply { mkdirs() }
+
+    private fun MessageDigest.hex(): String = digest().joinToString("") { "%02x".format(it) }
+
+    private fun copyWithDigest(uri: Uri, dest: File, digest: MessageDigest): Long? {
+        val input = context.contentResolver.openInputStream(uri) ?: return null
+        var total = 0L
+        input.use { ins ->
+            dest.outputStream().buffered().use { out ->
+                val buf = ByteArray(128 * 1024)
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n < 0) break
+                    digest.update(buf, 0, n)
+                    out.write(buf, 0, n)
+                    total += n
+                }
+            }
+        }
+        return total
+    }
+
+    private fun displayName(uri: Uri): String? = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { if (it.moveToFirst()) it.getString(0) else null }
+    }.getOrNull()
+
+    private fun detectFormat(file: File): BookFormat? {
+        val head = ByteArray(1024)
+        val n = file.inputStream().use { it.read(head) }
+        if (n < 4) return null
+        val text = String(head, 0, n, Charsets.ISO_8859_1)
+        if (text.contains("%PDF-")) return BookFormat.PDF
+        if (head[0] == 'P'.code.toByte() && head[1] == 'K'.code.toByte()) {
+            return runCatching {
+                ZipFile(file).use { z ->
+                    if (z.getEntry("META-INF/container.xml") != null ||
+                        z.entries().asSequence().any { it.name.endsWith(".opf", true) }
+                    ) BookFormat.EPUB else null
+                }
+            }.getOrNull()
+        }
+        return null
+    }
+
+    private fun renderPdfCover(pdf: File, out: File): Boolean = try {
+        ParcelFileDescriptor.open(pdf, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            PdfRenderer(pfd).use { renderer ->
+                if (renderer.pageCount == 0) return false
+                renderer.openPage(0).use { page ->
+                    val w = 480
+                    val h = (w.toFloat() * page.height / page.width.coerceAtLeast(1)).toInt().coerceIn(1, 1600)
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    bmp.eraseColor(Color.WHITE)
+                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    out.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+                    bmp.recycle()
+                    true
+                }
+            }
+        }
+    } catch (e: Exception) {
+        false // encrypted or damaged PDFs fall back to a generated cover
+    }
+
+    private fun saveCover(bytes: ByteArray, out: File): Boolean = try {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (bounds.outHeight / (sample * 2) >= 700 && bounds.outWidth / (sample * 2) >= 450) sample *= 2
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+        if (bmp == null) {
+            false
+        } else {
+            out.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+            bmp.recycle()
+            true
+        }
+    } catch (e: Exception) {
+        false
+    }
+
+    companion object {
+        /** "Chapter 2" sorts before "Chapter 10". */
+        fun naturalCompare(a: String, b: String): Int {
+            val re = Regex("\\d+|\\D+")
+            val pa = re.findAll(a.lowercase()).map { it.value }.toList()
+            val pb = re.findAll(b.lowercase()).map { it.value }.toList()
+            for (i in 0 until minOf(pa.size, pb.size)) {
+                val x = pa[i]
+                val y = pb[i]
+                val c = if (x[0].isDigit() && y[0].isDigit()) {
+                    val nx = x.trimStart('0')
+                    val ny = y.trimStart('0')
+                    if (nx.length != ny.length) nx.length - ny.length else nx.compareTo(ny)
+                } else {
+                    x.compareTo(y)
+                }
+                if (c != 0) return c
+            }
+            return pa.size - pb.size
+        }
+    }
+}
