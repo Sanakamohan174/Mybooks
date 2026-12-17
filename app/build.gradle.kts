@@ -16,13 +16,26 @@ android {
         versionName = "1.0"
     }
 
+    // Release key comes from GitHub Actions secrets (see build.yml). Without them, builds use the debug key.
+    val releaseKeystore = System.getenv("BOOKSHELF_KEYSTORE_FILE")?.let { file(it) }?.takeIf { it.isFile }
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = releaseKeystore
+                storePassword = System.getenv("BOOKSHELF_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("BOOKSHELF_KEY_ALIAS")
+                keyPassword = System.getenv("BOOKSHELF_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Signed with the debug key so the APK installs directly. Use your own key for Play Store.
-            signingConfig = signingConfigs.getByName("debug")
+            // Signed with the fixed release key when the secrets are set, so each build installs over the last.
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
     compileOptions {

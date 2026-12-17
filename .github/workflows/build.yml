@@ -14,7 +14,22 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
+      - name: Decode signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.BOOKSHELF_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/bookshelf-release.jks"
+            echo "BOOKSHELF_KEYSTORE_FILE=$RUNNER_TEMP/bookshelf-release.jks" >> "$GITHUB_ENV"
+            echo "Signing with the BookShelf release key."
+          else
+            echo "No signing key secrets set; signing with the debug key."
+          fi
       - name: Build release APK
+        env:
+          BOOKSHELF_KEYSTORE_PASSWORD: ${{ secrets.BOOKSHELF_KEYSTORE_PASSWORD }}
+          BOOKSHELF_KEY_ALIAS: ${{ secrets.BOOKSHELF_KEY_ALIAS }}
+          BOOKSHELF_KEY_PASSWORD: ${{ secrets.BOOKSHELF_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease --stacktrace
