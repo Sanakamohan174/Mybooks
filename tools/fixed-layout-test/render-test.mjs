@@ -18,12 +18,23 @@ const books = { fixed: path.join(here, "book", "OEBPS"), reflow: path.join(here,
 // Same types the app's EpubClient uses: .html is served as HTML, .xhtml as XHTML.
 const mime = { ".xhtml": "application/xhtml+xml", ".html": "text/html", ".css": "text/css", ".svg": "image/svg+xml" };
 
+const readerViewport = fs.readFileSync(path.join(webDir, "viewport.txt"), "utf8").trim();
+function withReaderViewport(doc) {
+  const cleaned = doc.replace(/<meta\b[^>]*\bname\s*=\s*["']viewport["'][^>]*>/gi, "");
+  const head = /<head\b[^>]*>/i.exec(cleaned);
+  if (!head) return doc;
+  const end = head.index + head[0].length;
+  return cleaned.slice(0, end) + `<meta name="viewport" content="${readerViewport}"/>` + cleaned.slice(end);
+}
+
 const server = http.createServer((req, res) => {
   const [, which, ...rest] = decodeURIComponent(req.url.split("?")[0]).split("/");
   const bookDir = books[which];
   const file = bookDir && path.join(bookDir, path.normalize(rest.join("/")).replace(/^([/\\])+/, ""));
   if (!file || !file.startsWith(bookDir) || !fs.existsSync(file)) { res.writeHead(404); res.end(); return; }
   res.writeHead(200, { "Content-Type": mime[path.extname(file)] || "application/octet-stream" });
+  // Like EpubClient, reflowed chapters get the reader's phone-width viewport in place of their own.
+  if (which === "reflow" && /\.x?html$/.test(file)) { res.end(withReaderViewport(fs.readFileSync(file, "utf8"))); return; }
   fs.createReadStream(file).pipe(res);
 });
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -38,12 +49,15 @@ const browser = await puppeteer.launch({
   headless: true,
   args: ["--no-sandbox", "--disable-gpu"],
 });
-// A phone screen in CSS pixels. Not "mobile" emulation: the app's WebView ignores the page's viewport meta.
+// A phone screen in CSS pixels for the fixed-layout pages.
 const viewport = { width: 411, height: 780, deviceScaleFactor: 2 };
+// Reflowed chapters run with real phone emulation: a 3x screen that zooms out pages wider than the
+// screen unless the viewport stops it, as the Android WebView does.
+const phone = { width: 400, height: 846, deviceScaleFactor: 3, isMobile: true, hasTouch: true };
 
-async function render(pageName, mode) {
+async function render(pageName, mode, fraction = 0) {
   const page = await browser.newPage();
-  await page.setViewport(viewport);
+  await page.setViewport(pageName.startsWith("Text/") ? phone : viewport);
   const logs = [];
   page.on("console", (m) => logs.push(m.text()));
   page.on("pageerror", (e) => logs.push("pageerror: " + e.message));
@@ -54,7 +68,7 @@ async function render(pageName, mode) {
   if (mode === "reflow") {
     await page.evaluate(pagedStyle);
     await page.evaluate(pagedJs);
-    await page.evaluate("__R.fixSparse();__R.goFraction(0);");
+    await page.evaluate(`__R.fixSparse();__R.goFraction(${fraction});`);
   } else if (mode === "scroll") {
     await page.evaluate(scrollStyle);
     await page.evaluate(scrollJs);
@@ -82,6 +96,8 @@ async function render(pageName, mode) {
       fitsScreen: b.left >= -1 && b.top >= -1 && b.right <= vw + 1 && b.bottom <= vh + 1,
       scale: window.__F ? window.__F.s : null,
       pages: window.__R ? window.__R.total : null,
+      zoom: window.visualViewport ? visualViewport.scale : 1,
+      screenWidth: innerWidth,
       textOnScreen: (() => {
         const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT); let n = 0;
         while (w.nextNode()) {
@@ -118,7 +134,14 @@ for (const p of ["Text/contents.html", "Text/script.html"]) {
     for (const l of r.logs) console.log("   console: " + l);
     if (r.textOnScreen < (p.endsWith("contents.html") ? 20 : 300)) { failed = true; console.log(`FAIL: ${p} shows too little text in ${label} mode`); }
     if (mode === "reflow" && p.endsWith("script.html") && !(r.pages > 5)) { failed = true; console.log(`FAIL: ${p} should run to many pages`); }
+    if (Math.abs(r.zoom - 1) > 0.01 || r.screenWidth !== phone.width) { failed = true; console.log(`FAIL: ${p} was zoomed to ${r.zoom} (${r.screenWidth}px wide) in ${label} mode`); }
   }
+}
+// Turning to the middle of a long chapter must still show text at full size.
+{
+  const r = await render("Text/script.html", "reflow", 0.5);
+  console.log(`Text/script.html middle page: ${r.textOnScreen} characters, zoom ${r.zoom}`);
+  if (r.textOnScreen < 300 || Math.abs(r.zoom - 1) > 0.01) { failed = true; console.log("FAIL: the middle page of script.html is empty or zoomed"); }
 }
 await browser.close();
 server.close();

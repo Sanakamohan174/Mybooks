@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -264,8 +265,25 @@ private class EpubController(
     }
 }
 
+internal const val READER_VIEWPORT = "width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no"
+private val VIEWPORT_META = Regex("""<meta\b[^>]*\bname\s*=\s*["']viewport["'][^>]*>""", RegexOption.IGNORE_CASE)
+private val HEAD_OPEN = Regex("""<head\b[^>]*>""", RegexOption.IGNORE_CASE)
+
+/**
+ * Replaces any viewport the chapter sets with a phone-width one that can't be zoomed. Without it the WebView
+ * shrinks a page that is wider than the screen (paged mode lays pages side by side) down to a quarter size.
+ */
+internal fun withReaderViewport(doc: String): String {
+    val cleaned = doc.replace(VIEWPORT_META, "")
+    val head = HEAD_OPEN.find(cleaned) ?: return doc
+    val tag = "<meta name=\"viewport\" content=\"$READER_VIEWPORT\"/>"
+    return cleaned.substring(0, head.range.last + 1) + tag + cleaned.substring(head.range.last + 1)
+}
+
 internal fun styleJs(css: String) =
-    "(function(){var s=document.getElementById('__rs');if(!s){s=document.createElement('style');s.id='__rs';" +
+    "(function(){var m=document.querySelector('meta[name=\"viewport\"]');if(!m&&document.head){m=document.createElement('meta');" +
+        "m.name='viewport';m.content='$READER_VIEWPORT';document.head.appendChild(m);}" +
+        "var s=document.getElementById('__rs');if(!s){s=document.createElement('style');s.id='__rs';" +
         "(document.head||document.documentElement).appendChild(s);}s.textContent=${JSONObject.quote(css)};})();"
 
 /**
@@ -277,8 +295,11 @@ internal const val PAGED_JS = """
 (function(){
 if(window.__R){window.__R.go(window.__R.cur,false);return;}
 var R=window.__R={cur:0,total:1};
-function W(){return window.innerWidth;}
-function el(){return document.scrollingElement||document.documentElement;}
+function W(){return document.documentElement.clientWidth||window.innerWidth;}
+function el(){return document.body;}
+(function(){var b=document.body;if(!b)return;var h=document.documentElement.clientHeight||window.innerHeight;
+ if(b.getBoundingClientRect().height<h*0.5){console.log('reader: page height came out as '+Math.round(b.getBoundingClientRect().height)+'px; using '+window.innerHeight+'px');
+  document.documentElement.style.setProperty('height',window.innerHeight+'px','important');b.style.setProperty('height',window.innerHeight+'px','important');}})();
 function total(){var sw=el().scrollWidth;return Math.max(1,Math.ceil((sw-2)/W()));}
 function setX(x){el().scrollLeft=x;}
 function getX(){return el().scrollLeft;}
@@ -310,7 +331,7 @@ document.addEventListener('touchstart',function(e){if(e.touches.length>1){down=f
  if(anim){cancelAnimationFrame(anim);anim=null;}var t=e.touches[0];sx=t.clientX;sy=t.clientY;st=Date.now();
  R.total=total();baseX=R.cur*W();down=true;moved=false;},{passive:true});
 document.addEventListener('touchmove',function(e){if(!down)return;var t=e.touches[0];var dx=t.clientX-sx,dy=t.clientY-sy;
- if(!moved&&Math.abs(dx)<8&&Math.abs(dy)<8)return;moved=true;e.preventDefault();
+ if(!moved&&Math.abs(dx)<8&&Math.abs(dy)<8)return;moved=true;if(e.cancelable)e.preventDefault();
  var resist=((R.cur==0&&dx>0)||(R.cur==R.total-1&&dx<0))?0.3:1;setX(baseX-dx*resist);},{passive:false});
 document.addEventListener('touchend',function(e){if(!down)return;down=false;var t=e.changedTouches[0];
  var dx=t.clientX-sx,dt=Date.now()-st;
@@ -469,6 +490,12 @@ private class EpubClient(private val c: EpubController) : WebViewClient() {
         }
         val mime = mimeFor(file.name)
         c.addLog("request ok: $path (${file.length()} bytes, $mime)")
+        // Reflowed chapters get a fixed phone-width viewport, so the WebView never zooms the page out.
+        val reflowChapter = path in c.spine && path !in c.fixedPages
+        if (mime == "text/html" && reflowChapter) {
+            val text = withReaderViewport(String(file.readBytes(), Charsets.UTF_8))
+            return WebResourceResponse(mime, "utf-8", ByteArrayInputStream(text.toByteArray(Charsets.UTF_8)))
+        }
         if (mime != "application/xhtml+xml") {
             return WebResourceResponse(mime, if (mime.startsWith("text/")) "utf-8" else null, FileInputStream(file))
         }
@@ -481,10 +508,15 @@ private class EpubClient(private val c: EpubController) : WebViewClient() {
             else "HTML fallback (text/html) because the XML parser said: $err"
             err != null
         }
-        if (!html) return WebResourceResponse(mime, null, ByteArrayInputStream(bytes))
-        val text = String(bytes, Charsets.UTF_8).replace(SELF_CLOSING) { m ->
+        if (!html) {
+            if (!reflowChapter) return WebResourceResponse(mime, null, ByteArrayInputStream(bytes))
+            val xml = withReaderViewport(String(bytes, Charsets.UTF_8))
+            return WebResourceResponse(mime, "utf-8", ByteArrayInputStream(xml.toByteArray(Charsets.UTF_8)))
+        }
+        var text = String(bytes, Charsets.UTF_8).replace(SELF_CLOSING) { m ->
             "<${m.groupValues[1]}${m.groupValues[2]}></${m.groupValues[1]}>"
         }
+        if (reflowChapter) text = withReaderViewport(text)
         return WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(text.toByteArray(Charsets.UTF_8)))
     }
 
@@ -569,7 +601,7 @@ internal fun buildCss(theme: ReaderTheme, font: ReaderFont, lineSpacing: Float, 
                 "padding:28px ${margin}px 44px ${margin}px !important;box-sizing:border-box !important;" +
                 "-webkit-column-width:calc(100vw - ${2 * margin}px) !important;column-width:calc(100vw - ${2 * margin}px) !important;" +
                 "-webkit-column-gap:${2 * margin}px !important;column-gap:${2 * margin}px !important;" +
-                "column-fill:auto !important;overflow:visible !important;}"
+                "column-fill:auto !important;overflow:hidden !important;}"
         )
         append("img,svg,video{max-height:calc(100vh - 96px) !important;object-fit:contain;break-inside:avoid;}")
         append("h1,h2,h3,h4{break-after:avoid !important;page-break-after:avoid !important;}")
@@ -682,6 +714,9 @@ private fun EpubReaderContent(vm: AppViewModel, book: Book, s: EpubState) {
         AndroidView(
             factory = { ctx ->
                 WebView(ctx).apply {
+                    // Without MATCH_PARENT the WebView gets WRAP_CONTENT from Compose. It then lays the page
+                    // out with a height of zero, so 100vh is 0 and the reader's pages collapse to nothing.
+                    layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
                     setBackgroundColor(bg.toArgb())
                     settings.javaScriptEnabled = true
                     settings.allowFileAccess = false // the book is served from its own https origin
@@ -689,6 +724,8 @@ private fun EpubReaderContent(vm: AppViewModel, book: Book, s: EpubState) {
                     settings.domStorageEnabled = false
                     settings.setSupportZoom(false)
                     settings.builtInZoomControls = false
+                    settings.useWideViewPort = false
+                    settings.loadWithOverviewMode = false
                     settings.textZoom = zoom
                     disableForcedDarkening(this)
                     isHorizontalScrollBarEnabled = false
@@ -952,7 +989,8 @@ private fun DisplaySettingsSheet(vm: AppViewModel, onDismiss: () -> Unit) {
 private const val SNAPSHOT_JS = """
 (function(){try{var d=document,b=d.body,de=d.documentElement,out={};
 out.url=location.href;out.contentType=d.contentType;out.readyState=d.readyState;out.compatMode=d.compatMode;
-out.viewport=innerWidth+'x'+innerHeight;out.scrollWidth=de.scrollWidth;out.scrollHeight=de.scrollHeight;
+out.viewport=innerWidth+'x'+innerHeight;out.layoutViewport=de.clientWidth+'x'+de.clientHeight;out.zoom=window.visualViewport?visualViewport.scale:null;
+var vm=d.querySelector('meta[name="viewport"]');out.viewportMeta=vm?vm.content:null;if(b){out.bodyScroll=b.scrollLeft+','+b.scrollTop+' of '+b.scrollWidth+'x'+b.scrollHeight;}out.scrollWidth=de.scrollWidth;out.scrollHeight=de.scrollHeight;
 out.scrollLeft=(d.scrollingElement||de).scrollLeft;out.scrollTop=(d.scrollingElement||de).scrollTop;
 if(window.__R){out.page=window.__R.cur;out.pages=window.__R.total;out.sparseFixed=!!window.__R.sparseFixed;}
 var all=d.getElementsByTagName('*');out.elements=all.length;
@@ -1009,6 +1047,10 @@ private fun webViewState(wv: WebView?, bg: Int): String = buildString {
     else if (android.os.Build.VERSION.SDK_INT >= 29) line("WebView force dark", runCatching { wv.settings.forceDark }.getOrNull())
     line("Text zoom", wv.settings.textZoom)
     line("Hardware accelerated", wv.isHardwareAccelerated)
+    line("Layout size", wv.layoutParams?.let { lp ->
+        fun d(v: Int) = when (v) { ViewGroup.LayoutParams.MATCH_PARENT -> "match parent"; ViewGroup.LayoutParams.WRAP_CONTENT -> "wrap content"; else -> "${v}px" }
+        "${d(lp.width)} x ${d(lp.height)}"
+    } ?: "none")
     val drawn = runCatching {
         val w = (wv.width / 3).coerceAtLeast(1)
         val h = (wv.height / 3).coerceAtLeast(1)
