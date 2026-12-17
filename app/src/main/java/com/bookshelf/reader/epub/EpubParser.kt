@@ -271,6 +271,8 @@ object EpubParser {
         fun target(name: String): File? = File(dest, name).takeIf { it.canonicalPath.startsWith(root) } // zip-slip guard
 
         var needStream = false
+        val names = LinkedHashSet<String>() // every file entry the zip lists, for the skipped-entries report
+        val partial = LinkedHashSet<String>() // chapters kept although they couldn't be read to the end
         try {
             ZipFile(epub).use { zip ->
                 // The unpacked book needs about the sum of the entry sizes; check before writing anything.
@@ -283,6 +285,7 @@ object EpubParser {
                         out.mkdirs()
                         continue
                     }
+                    names += entry.name
                     try {
                         out.parentFile?.mkdirs()
                         zip.getInputStream(entry).use { input -> out.outputStream().use { input.copyTo(it) } }
@@ -303,7 +306,7 @@ object EpubParser {
         }
 
         if (needStream) try {
-            forEachStreamEntry(epub, { name -> target(name)?.isFile == false }) { name, input ->
+            forEachStreamEntry(epub, { name -> names += name; target(name)?.isFile == false }) { name, input ->
                 val out = target(name) ?: return@forEachStreamEntry false
                 out.parentFile?.mkdirs()
                 try {
@@ -311,7 +314,7 @@ object EpubParser {
                     true
                 } catch (e: Exception) {
                     // Keep what was readable of a chapter; drop partial pictures, fonts and the like.
-                    if (isOutOfSpace(e) || !(isTextDocument(name) && out.length() > 0)) out.delete()
+                    if (isOutOfSpace(e) || !(isTextDocument(name) && out.length() > 0)) out.delete() else partial += name
                     throw e
                 }
             }
@@ -319,8 +322,24 @@ object EpubParser {
             dest.deleteRecursively()
             throw if (e is NotEnoughSpaceException) e else notEnoughSpace(epub.length(), dest.usableSpace, "open this book")
         }
-        File(dest, ".complete").writeText("2")
+        // Record what couldn't be unpacked, for the reader's debug info.
+        val skipped = names.filter { target(it)?.isFile != true }
+        runCatching {
+            File(dest, SKIPPED_FILE).writeText(
+                buildString {
+                    skipped.forEach { append("skipped\t").append(it).append('\n') }
+                    partial.forEach { append("partial\t").append(it).append('\n') }
+                    append("entries\t").append(names.size).append('\n')
+                    append("streamed\t").append(needStream).append('\n')
+                }
+            )
+        }
+        File(dest, ".complete").writeText(EXTRACT_VERSION)
     }
+
+    /** Written by [extract]; a book unpacked by an older version is unpacked again. */
+    const val EXTRACT_VERSION = "3"
+    const val SKIPPED_FILE = ".skipped"
 
     private fun isTextDocument(name: String): Boolean =
         name.substringAfterLast('.', "").lowercase() in setOf("xhtml", "html", "htm")

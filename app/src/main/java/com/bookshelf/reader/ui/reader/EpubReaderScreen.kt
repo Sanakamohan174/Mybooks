@@ -6,7 +6,9 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.view.View
+import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -47,6 +49,20 @@ import androidx.compose.material.icons.filled.FormatSize
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Toc
+import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.TextButton
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -98,7 +114,13 @@ import java.io.IOException
 import kotlin.math.floor
 import kotlin.math.roundToInt
 
-private class EpubState(val root: File, val pkg: EpubParser.EpubPackage, val toc: List<EpubParser.TocEntry>)
+private class EpubState(
+    val root: File,
+    val pkg: EpubParser.EpubPackage,
+    val toc: List<EpubParser.TocEntry>,
+    /** Spine entries left out because their file couldn't be unpacked. */
+    val missingChapters: List<String> = emptyList(),
+)
 
 @Composable
 fun EpubReaderScreen(vm: AppViewModel, book: Book) {
@@ -110,7 +132,8 @@ fun EpubReaderScreen(vm: AppViewModel, book: Book) {
         try {
             state = withContext(Dispatchers.IO) {
                 val root = File(context.filesDir, "epub/${book.id}")
-                if (!File(root, ".complete").exists()) {
+                val done = File(root, ".complete")
+                if (!done.exists() || runCatching { done.readText() }.getOrNull() != EpubParser.EXTRACT_VERSION) {
                     root.deleteRecursively()
                     EpubParser.extract(File(book.filePath), root)
                 }
@@ -118,12 +141,13 @@ fun EpubReaderScreen(vm: AppViewModel, book: Book) {
                 if (full.spine.isEmpty()) throw IOException("This book has no chapters listed.")
                 // Leave out chapters that couldn't be unpacked, so the rest of the book still opens.
                 val pkg = full.copy(spine = full.spine.filter { File(root, it).isFile })
+                val missing = full.spine.filterNot { File(root, it).isFile }
                 if (pkg.spine.isEmpty()) {
                     root.deleteRecursively()
                     throw IOException("Every chapter in this file is damaged, so there's nothing to show.")
                 }
                 val toc = runCatching { EpubParser.readToc(root, pkg) }.getOrDefault(emptyList())
-                EpubState(root, pkg, toc)
+                EpubState(root, pkg, toc, missing)
             }
         } catch (e: Exception) {
             error = "Couldn't open this EPUB.\n${e.message ?: ""}"
@@ -156,6 +180,22 @@ private class EpubController(val root: File, val spine: List<String>) {
 
     var currentIndex = 0
 
+    /** Recent console messages, JS errors and requests, for "Show debug info". */
+    private val log = java.util.ArrayDeque<String>()
+    /** Chapter path -> how it was handed to the WebView. */
+    val servedAs = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val t0 = System.currentTimeMillis()
+
+    fun addLog(line: String) {
+        val t = (System.currentTimeMillis() - t0) / 100 / 10.0
+        synchronized(log) {
+            log.addLast("[${t}s] $line")
+            while (log.size > 200) log.removeFirst()
+        }
+    }
+
+    fun logLines(): List<String> = synchronized(log) { log.toList() }
+
     fun urlFor(index: Int): String = BOOK_ORIGIN + spine[index.coerceIn(0, spine.lastIndex)]
         .split('/').joinToString("/") { Uri.encode(it) }
 
@@ -175,6 +215,7 @@ private class EpubController(val root: File, val spine: List<String>) {
         pendingFraction = fraction.coerceIn(0f, 1f)
         pendingFragment = fragment
         currentIndex = index.coerceIn(0, spine.lastIndex)
+        addLog("load chapter ${currentIndex + 1}: ${spine[currentIndex]}")
         wv.alpha = 0f
         wv.loadUrl(urlFor(currentIndex))
     }
@@ -231,6 +272,7 @@ R.fraction=function(){return R.total>1?R.cur/(R.total-1):0;};
  for(var k=0;k<all.length;k++){if(getComputedStyle(all[k]).position==='fixed')all[k].style.position='static';}})();
 R.fixSparse=function(){if(R.sparseFixed)return;R.sparseFixed=true;var t=total();if(t<4)return;
  var n=((document.body&&document.body.innerText)||'').replace(/\s+/g,' ').length;
+ console.log('reader: fixSparse pages='+t+' chars='+n+(n/t>=120?' (book styles kept)':' (book styles dropped)'));
  if(n/t>=120)return;
  var ss=document.styleSheets;for(var i=0;i<ss.length;i++){var o=ss[i].ownerNode;if(!o||o.id!=='__rs')ss[i].disabled=true;}
  var els=document.body.querySelectorAll('[style]');
@@ -330,15 +372,15 @@ private fun mimeFor(name: String): String = when (name.substringAfterLast('.', "
     else -> "application/octet-stream"
 }
 
-/** True if the bytes parse as XML. WebView shows only the part before the first XML error otherwise. */
-private fun isWellFormedXml(bytes: ByteArray): Boolean = try {
+/** Null if the bytes parse as XML, else the parser's error. WebView shows only the part before the first XML error. */
+private fun xmlError(bytes: ByteArray): String? = try {
     val p = android.util.Xml.newPullParser()
     p.setFeature(org.xmlpull.v1.XmlPullParser.FEATURE_PROCESS_NAMESPACES, true)
     p.setInput(bytes.inputStream(), null)
     while (p.next() != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) Unit
-    true
+    null
 } catch (e: Exception) {
-    false
+    (e.message ?: e.javaClass.simpleName).take(300)
 }
 
 private class EpubClient(private val c: EpubController) : WebViewClient() {
@@ -350,16 +392,23 @@ private class EpubClient(private val c: EpubController) : WebViewClient() {
         val path = c.pathOf(request.url) ?: return null
         val file = File(c.root, path)
         if (!file.canonicalPath.startsWith(rootPath) || !file.isFile) {
+            c.addLog("request 404: $path")
             return WebResourceResponse("text/plain", "utf-8", 404, "Not found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
         }
         val mime = mimeFor(file.name)
+        c.addLog("request ok: $path (${file.length()} bytes, $mime)")
         if (mime != "application/xhtml+xml") {
             return WebResourceResponse(mime, if (mime.startsWith("text/")) "utf-8" else null, FileInputStream(file))
         }
         // XHTML: strict XML parsing stops at the first error (an undefined entity like &nbsp;, a stray
         // ampersand), which leaves only the first heading on screen. Such chapters are read as HTML.
         val bytes = file.readBytes()
-        val html = asHtml.getOrPut(path) { !isWellFormedXml(bytes) }
+        val html = asHtml.getOrPut(path) {
+            val err = xmlError(bytes)
+            c.servedAs[path] = if (err == null) "XHTML (valid XML, application/xhtml+xml)"
+            else "HTML fallback (text/html) because the XML parser said: $err"
+            err != null
+        }
         if (!html) return WebResourceResponse(mime, null, ByteArrayInputStream(bytes))
         val text = String(bytes, Charsets.UTF_8).replace(SELF_CLOSING) { m ->
             "<${m.groupValues[1]}${m.groupValues[2]}></${m.groupValues[1]}>"
@@ -376,6 +425,7 @@ private class EpubClient(private val c: EpubController) : WebViewClient() {
     }
 
     override fun onPageFinished(view: WebView, url: String?) {
+        c.addLog("page finished: ${c.pathOf(url?.let { Uri.parse(it) }) ?: url}")
         val idx = c.indexOfUrl(url)
         if (idx >= 0) c.onChapterLoaded(idx)
         view.evaluateJavascript(styleJs(c.css), null)
@@ -390,7 +440,10 @@ private class EpubClient(private val c: EpubController) : WebViewClient() {
             if (frag != null) "var e=document.getElementById(${JSONObject.quote(frag)});if(e)e.scrollIntoView();"
             else "window.scrollTo(0,(document.documentElement.scrollHeight-window.innerHeight)*$f);"
         }
-        view.evaluateJavascript("setTimeout(function(){try{$restore}catch(e){}ReaderBridge.onReady();},90);", null)
+        view.evaluateJavascript(
+            "setTimeout(function(){try{$restore}catch(e){console.error('reader: restore failed: '+e)}ReaderBridge.onReady();},90);",
+            null
+        )
         c.pendingFragment = null
         c.pendingFraction = 0f
     }
@@ -458,6 +511,8 @@ private fun EpubReaderContent(vm: AppViewModel, book: Book, s: EpubState) {
     var showToc by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var showBookmarks by remember { mutableStateOf(false) }
+    var showMenu by remember { mutableStateOf(false) }
+    var showDebug by remember { mutableStateOf(false) }
 
     val theme = vm.readerTheme
     val font = vm.readerFont
@@ -551,6 +606,15 @@ private fun EpubReaderContent(vm: AppViewModel, book: Book, s: EpubState) {
                     overScrollMode = View.OVER_SCROLL_NEVER
                     addJavascriptInterface(ReaderBridge(controller), "ReaderBridge")
                     webViewClient = EpubClient(controller)
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onConsoleMessage(m: ConsoleMessage): Boolean {
+                            val src = m.sourceId()?.substringAfterLast('/')?.takeIf { it.isNotEmpty() }
+                            controller.addLog(
+                                "console ${m.messageLevel()}: ${m.message()}" + (src?.let { " ($it:${m.lineNumber()})" } ?: "")
+                            )
+                            return true
+                        }
+                    }
                     controller.webView = this
                     controller.load(chapter, fraction)
                 }
@@ -594,6 +658,16 @@ private fun EpubReaderContent(vm: AppViewModel, book: Book, s: EpubState) {
                     }) { Icon(Icons.Filled.BookmarkAdd, "Bookmark") }
                     IconButton(onClick = { showBookmarks = true }) { Icon(Icons.Filled.Bookmarks, "Bookmarks") }
                     IconButton(onClick = { showSettings = true }) { Icon(Icons.Filled.FormatSize, "Display settings") }
+                    Box {
+                        IconButton(onClick = { showMenu = true }) { Icon(Icons.Filled.MoreVert, "More") }
+                        DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Show debug info") },
+                                leadingIcon = { Icon(Icons.Filled.BugReport, null) },
+                                onClick = { showMenu = false; showDebug = true }
+                            )
+                        }
+                    }
                 }
             },
             bottom = {
@@ -651,6 +725,9 @@ private fun EpubReaderContent(vm: AppViewModel, book: Book, s: EpubState) {
     }
     if (showSettings) {
         DisplaySettingsSheet(vm, onDismiss = { showSettings = false })
+    }
+    if (showDebug) {
+        DebugInfoDialog(book, s, controller, chapter, onDismiss = { showDebug = false })
     }
     if (showBookmarks) {
         BookmarksSheet(
@@ -775,4 +852,171 @@ private fun DisplaySettingsSheet(vm: AppViewModel, onDismiss: () -> Unit) {
             }
         }
     }
+}
+
+// ------------------------------------------------------------------ debug info
+
+/** Asks the open page what it actually rendered. Runs in the page; returns a JSON string. */
+private const val SNAPSHOT_JS = """
+(function(){try{var d=document,b=d.body,de=d.documentElement,out={};
+out.url=location.href;out.contentType=d.contentType;out.readyState=d.readyState;out.compatMode=d.compatMode;
+out.viewport=innerWidth+'x'+innerHeight;out.scrollWidth=de.scrollWidth;out.scrollHeight=de.scrollHeight;
+out.scrollLeft=(d.scrollingElement||de).scrollLeft;out.scrollTop=(d.scrollingElement||de).scrollTop;
+if(window.__R){out.page=window.__R.cur;out.pages=window.__R.total;out.sparseFixed=!!window.__R.sparseFixed;}
+var all=d.getElementsByTagName('*');out.elements=all.length;
+var pe=d.getElementsByTagName('parsererror');out.parserError=pe.length?(pe[0].textContent||'').slice(0,300):null;
+out.bodyTextLength=b?(b.innerText||'').length:-1;out.bodyTextContentLength=b?(b.textContent||'').length:-1;
+if(b){var cs=getComputedStyle(b);out.body={font:cs.fontFamily,fontSize:cs.fontSize,color:cs.color,background:cs.backgroundColor,
+display:cs.display,columnWidth:cs.columnWidth,columnCount:cs.columnCount,height:cs.height,overflow:cs.overflow,
+visibility:cs.visibility,opacity:cs.opacity,writingMode:cs.writingMode};}
+var hidden=0,clear=0,offPage=0,texty=0,samples=[];
+for(var i=0;i<all.length&&i<6000;i++){var e=all[i];if(e.closest&&e.closest('head'))continue;var c=getComputedStyle(e);
+ var own=0;for(var k=0;k<e.childNodes.length;k++){var n=e.childNodes[k];if(n.nodeType===3&&n.nodeValue.trim())own+=n.nodeValue.trim().length;}
+ if(!own)continue;texty++;
+ var why=null;if(c.display==='none')why='display:none';else if(c.visibility==='hidden')why='visibility:hidden';
+ else if(parseFloat(c.opacity)===0)why='opacity:0';else if(c.color===c.backgroundColor&&c.color!=='rgba(0, 0, 0, 0)')why='color=background';
+ else{var r=e.getBoundingClientRect();if(r.width===0||r.height===0)why='zero size';
+  else if(r.bottom<-5000||r.top>de.scrollHeight+5000||r.right<-200000)why='far off page ('+Math.round(r.left)+','+Math.round(r.top)+')';}
+ if(why){if(why.indexOf('display')===0||why.indexOf('visib')===0)hidden++;else if(why.indexOf('far')===0)offPage++;else clear++;
+  if(samples.length<12)samples.push(e.tagName.toLowerCase()+(e.className?'.'+String(e.className).split(' ')[0]:'')+' '+why+': '+(e.textContent||'').trim().slice(0,40));}}
+out.textElements=texty;out.textHidden=hidden;out.textInvisible=clear;out.textOffPage=offPage;out.hiddenSamples=samples;
+var ss=[];for(var j=0;j<d.styleSheets.length;j++){var s=d.styleSheets[j],nr=-1;try{nr=s.cssRules.length}catch(x){}
+ var o=s.ownerNode;ss.push((s.href?s.href.replace(location.origin,''):('inline'+(o&&o.id?'#'+o.id:'')))+' rules='+nr+(s.disabled?' DISABLED':''));}
+out.styleSheets=ss;
+var imgs=d.images,broken=0;for(var m=0;m<imgs.length;m++){if(imgs[m].complete&&imgs[m].naturalWidth===0)broken++;}
+out.images=imgs.length;out.brokenImages=broken;
+var links=d.links;out.links=links.length;
+out.firstVisibleText=b?(b.innerText||'').replace(/\s+/g,' ').slice(0,300):'';
+out.bodyHtmlStart=b?b.innerHTML.slice(0,500):'';
+return JSON.stringify(out);}catch(err){return JSON.stringify({snapshotError:String(err)});}})()
+"""
+
+private suspend fun pageSnapshot(wv: WebView?): String {
+    if (wv == null) return "(no page open)"
+    val raw = kotlinx.coroutines.withTimeoutOrNull(4000) {
+        suspendCancellableCoroutine<String?> { cont -> wv.evaluateJavascript(SNAPSHOT_JS) { cont.resume(it) } }
+    } ?: return "(the page didn't answer within 4 seconds)"
+    return runCatching {
+        val str = org.json.JSONTokener(raw).nextValue() as? String ?: return@runCatching raw ?: "null"
+        JSONObject(str).toString(2)
+    }.getOrElse { raw ?: "null" }
+}
+
+private fun buildDebugInfo(
+    context: android.content.Context,
+    book: Book,
+    s: EpubState,
+    c: EpubController,
+    chapter: Int,
+    snapshot: String,
+): String = buildString {
+    fun line(k: String, v: Any?) = append(k).append(": ").append(v).append('\n')
+    append("=== BookShelf EPUB debug info ===\n")
+    val version = runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull()
+    line("App", version)
+    line("Android", "${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT}), ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
+    val wvPkg = runCatching { WebView.getCurrentWebViewPackage() }.getOrNull()
+    line("WebView", wvPkg?.let { "${it.packageName} ${it.versionName}" })
+    line("Book", book.title)
+    val file = File(book.filePath)
+    line("Book file size", "${file.length()} bytes")
+    line("OPF", s.pkg.opfPath)
+    line("Chapters in spine", s.pkg.spine.size + s.missingChapters.size)
+    line("Chapters missing after unpacking", s.missingChapters.size)
+    s.missingChapters.take(20).forEach { append("  - ").append(it).append('\n') }
+    line("Table of contents entries", s.toc.size)
+
+    append("\n--- Unpacking ---\n")
+    val skippedFile = File(s.root, EpubParser.SKIPPED_FILE)
+    if (!skippedFile.isFile) {
+        append("No record (book was unpacked by an older build).\n")
+    } else {
+        val rows = skippedFile.readLines().map { it.substringBefore('\t') to it.substringAfter('\t') }
+        val skipped = rows.filter { it.first == "skipped" }.map { it.second }
+        val partial = rows.filter { it.first == "partial" }.map { it.second }
+        line("Zip entries", rows.firstOrNull { it.first == "entries" }?.second)
+        line("Needed streaming fallback", rows.firstOrNull { it.first == "streamed" }?.second)
+        line("Skipped entries", skipped.size)
+        skipped.take(30).forEach { append("  - ").append(it).append('\n') }
+        if (skipped.size > 30) append("  … and ${skipped.size - 30} more\n")
+        line("Chapters kept partly read", partial.size)
+        partial.take(30).forEach { append("  - ").append(it).append('\n') }
+    }
+
+    append("\n--- Current chapter ---\n")
+    val path = s.pkg.spine.getOrNull(chapter) ?: ""
+    val chFile = File(s.root, path)
+    line("Index", "${chapter + 1} of ${s.pkg.spine.size}")
+    line("Path", path)
+    line("Manifest media type", s.pkg.manifest.firstOrNull { it.path == path }?.mediaType)
+    line("File exists", chFile.isFile)
+    line("File size", "${chFile.length()} bytes")
+    line("Served as", c.servedAs[path] ?: "not an .xhtml file, or not requested yet")
+    if (chFile.isFile) {
+        val head = runCatching {
+            chFile.inputStream().use { input ->
+                val buf = ByteArray(4096)
+                val n = input.read(buf).coerceAtLeast(0)
+                String(buf, 0, n, Charsets.UTF_8)
+            }
+        }.getOrDefault("")
+        append("First 300 chars of source:\n").append(head.take(300)).append("\n")
+        val tail = runCatching {
+            java.io.RandomAccessFile(chFile, "r").use { raf ->
+                val n = minOf(200L, raf.length()).toInt()
+                raf.seek(raf.length() - n)
+                val b = ByteArray(n)
+                raf.readFully(b)
+                String(b, Charsets.UTF_8)
+            }
+        }.getOrDefault("")
+        append("Last 200 chars of source:\n").append(tail).append("\n")
+    }
+
+    append("\n--- What the page rendered ---\n").append(snapshot).append('\n')
+
+    append("\n--- Console, errors and requests (newest last) ---\n")
+    val lines = c.logLines()
+    if (lines.isEmpty()) append("(none)\n") else lines.forEach { append(it).append('\n') }
+}
+
+@Composable
+private fun DebugInfoDialog(book: Book, s: EpubState, c: EpubController, chapter: Int, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    var info by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        val snapshot = runCatching { pageSnapshot(c.webView) }.getOrElse { "snapshot failed: $it" }
+        info = withContext(Dispatchers.IO) {
+            runCatching { buildDebugInfo(context, book, s, c, chapter, snapshot) }
+                .getOrElse { "Couldn't build debug info: $it\n\n$snapshot" }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Debug info") },
+        text = {
+            Box(Modifier.heightIn(max = 460.dp)) {
+                SelectionContainer {
+                    Text(
+                        info ?: "Collecting…",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                        modifier = Modifier.verticalScroll(rememberScrollState())
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = info != null,
+                onClick = {
+                    clipboard.setText(AnnotatedString(info ?: ""))
+                    Toast.makeText(context, "Debug info copied", Toast.LENGTH_SHORT).show()
+                }
+            ) { Text("Copy") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Close") } }
+    )
 }
