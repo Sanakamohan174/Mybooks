@@ -184,8 +184,38 @@ class BookImporter(private val context: Context, private val repo: BookRepositor
         val named = uris.map { it to (displayName(it) ?: it.lastPathSegment ?: "track") }
             .sortedWith { a, b -> naturalCompare(a.second, b.second) }
 
+        val label = folderName ?: named.first().second
+        val audioRoot = File(context.filesDir, "audio").apply { mkdirs() }
+        // A multi-GB folder must fit before copying starts.
+        val sizes = named.map { reportedSize(it.first) }
+        val expectedTotal = sizes.sumOf { it ?: 0L }
+        val free = audioRoot.usableSpace
+        if (expectedTotal > 0 && free in 1 until expectedTotal + 20L * 1024 * 1024) {
+            return Result.Failed(label, EpubParser.notEnoughSpace(expectedTotal, free, "add this audiobook").message!!)
+        }
+
         val key = UUID.randomUUID().toString()
-        val dir = File(File(context.filesDir, "audio"), key).apply { mkdirs() }
+        val dir = File(audioRoot, key).apply { mkdirs() }
+        return try {
+            importAudioFiles(named, sizes, dir, key, folderName, label)
+        } catch (e: Exception) {
+            dir.deleteRecursively() // never keep a half-copied audiobook
+            if (EpubParser.isOutOfSpace(e)) {
+                Result.Failed(label, "Not enough free storage to add this audiobook. Free some space and try again.")
+            } else {
+                throw e
+            }
+        }
+    }
+
+    private suspend fun importAudioFiles(
+        named: List<Pair<Uri, String>>,
+        sizes: List<Long?>,
+        dir: File,
+        key: String,
+        folderName: String?,
+        label: String,
+    ): Result {
         val digest = MessageDigest.getInstance("SHA-256")
         var totalSize = 0L
         val copied = mutableListOf<Pair<File, String>>()
@@ -193,6 +223,10 @@ class BookImporter(private val context: Context, private val repo: BookRepositor
             val safe = name.replace(Regex("[^A-Za-z0-9._ -]"), "_").take(80)
             val out = File(dir, "%04d_%s".format(i, safe))
             val size = copyWithDigest(uri, out, digest)
+            val expected = sizes[i]
+            if (size != null && expected != null && expected > 0 && size < expected) {
+                throw java.io.IOException("\"$name\" didn't copy completely ($size of $expected bytes). Please try again.")
+            }
             if (size != null) {
                 totalSize += size
                 copied.add(out to name)
@@ -235,7 +269,7 @@ class BookImporter(private val context: Context, private val repo: BookRepositor
         }
         if (tracks.isEmpty()) {
             dir.deleteRecursively()
-            return Result.Failed(folderName ?: named.first().second, "No playable audio found")
+            return Result.Failed(label, "No playable audio found")
         }
 
         val title = album
@@ -244,6 +278,7 @@ class BookImporter(private val context: Context, private val repo: BookRepositor
         var cover: String? = null
         val coverFile = File(coversDir(), "$key.jpg")
         picture?.let { if (saveCover(it, coverFile)) cover = coverFile.path }
+        picture = null // can be several MB; let it go before the database write
 
         val id = repo.insertBook(
             title = title,

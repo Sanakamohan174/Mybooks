@@ -61,6 +61,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -110,19 +111,55 @@ private class PdfDoc(file: File) {
     private var closed = false
 
     val pageCount: Int = renderer.pageCount
-    val pageAspects: FloatArray = FloatArray(pageCount) { i ->
-        renderer.openPage(i).use { it.width.toFloat() / it.height.coerceAtLeast(1) }
+
+    /**
+     * Width / height of each page. Only the first page is measured when the book opens, so a big
+     * scanned PDF with thousands of pages opens straight away; [measureAll] fills in the rest.
+     */
+    val pageAspects = mutableStateListOf<Float>().apply {
+        val first = if (pageCount > 0) renderer.openPage(0).use { it.width.toFloat() / it.height.coerceAtLeast(1) } else 0.7f
+        repeat(pageCount) { add(first) }
+    }
+
+    /** Measures every page in the background, one at a time so page renders aren't held up. */
+    suspend fun measureAll() {
+        for (i in 1 until pageCount) {
+            val aspect = mutex.withLock {
+                if (closed) return
+                runCatching { renderer.openPage(i).use { it.width.toFloat() / it.height.coerceAtLeast(1) } }.getOrNull()
+            } ?: continue
+            if (aspect > 0f && kotlin.math.abs(aspect - pageAspects[i]) > 0.001f) {
+                withContext(Dispatchers.Main) { pageAspects[i] = aspect }
+            }
+        }
     }
 
     suspend fun render(index: Int, width: Int): Bitmap? = mutex.withLock {
         if (closed) return@withLock null
         renderer.openPage(index).use { page ->
-            val h = (width.toFloat() * page.height / page.width.coerceAtLeast(1)).roundToInt().coerceIn(1, 6000)
-            val bmp = Bitmap.createBitmap(width, h, Bitmap.Config.ARGB_8888)
+            var w = width
+            var h = (w.toFloat() * page.height / page.width.coerceAtLeast(1)).roundToInt().coerceIn(1, 6000)
+            // Keep one page bitmap to a sane size; a zoomed tall scan could otherwise need 60+ MB.
+            val pixels = w.toLong() * h
+            if (pixels > MAX_PAGE_PIXELS) {
+                val f = kotlin.math.sqrt(MAX_PAGE_PIXELS.toDouble() / pixels)
+                w = (w * f).toInt().coerceAtLeast(1)
+                h = (h * f).toInt().coerceAtLeast(1)
+            }
+            val bmp = try {
+                Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            } catch (e: OutOfMemoryError) {
+                // Low on memory: fall back to half resolution rather than a blank page.
+                Bitmap.createBitmap((w / 2).coerceAtLeast(1), (h / 2).coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+            }
             bmp.eraseColor(android.graphics.Color.WHITE)
             page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
             bmp
         }
+    }
+
+    companion object {
+        private const val MAX_PAGE_PIXELS = 8_000_000L // about 32 MB per bitmap
     }
 
     suspend fun close() = mutex.withLock {
@@ -158,12 +195,18 @@ fun PdfReaderScreen(vm: AppViewModel, book: Book) {
     var error by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(book.id) {
-        try {
-            doc = withContext(Dispatchers.IO) { PdfDoc(File(book.filePath)) }
+        val opened = try {
+            withContext(Dispatchers.IO) { PdfDoc(File(book.filePath)) }
         } catch (e: SecurityException) {
             error = "This PDF is password-protected and can't be opened."
+            null
         } catch (e: Exception) {
             error = "Couldn't open this PDF.\n${e.message ?: ""}"
+            null
+        }
+        if (opened != null) {
+            doc = opened
+            withContext(Dispatchers.IO) { opened.measureAll() }
         }
     }
     DisposableEffect(Unit) {
