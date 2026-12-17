@@ -8,6 +8,7 @@ import android.os.Looper
 import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
@@ -90,7 +91,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
 import kotlin.math.floor
 import kotlin.math.roundToInt
@@ -151,19 +154,29 @@ private class EpubController(val root: File, val spine: List<String>) {
     var onTap: () -> Unit = {}
     var onEdge: (Int) -> Unit = {}
 
-    private val canonical = spine.map { File(root, it).canonicalPath }
+    var currentIndex = 0
+
+    fun urlFor(index: Int): String = BOOK_ORIGIN + spine[index.coerceIn(0, spine.lastIndex)]
+        .split('/').joinToString("/") { Uri.encode(it) }
+
+    /** Path inside the book for one of our own URLs, or null for anything else. */
+    fun pathOf(url: Uri?): String? {
+        if (url == null || url.scheme != "https" || url.host != BOOK_HOST) return null
+        return EpubParser.resolvePath("", url.encodedPath ?: return null)
+    }
 
     fun indexOfUrl(url: String?): Int {
-        val path = url?.let { Uri.parse(it).path } ?: return -1
-        return canonical.indexOf(File(path).canonicalPath)
+        val path = pathOf(url?.let { Uri.parse(it) }) ?: return -1
+        return spine.indexOf(path)
     }
 
     fun load(index: Int, fraction: Float, fragment: String? = null) {
         val wv = webView ?: return
         pendingFraction = fraction.coerceIn(0f, 1f)
         pendingFragment = fragment
+        currentIndex = index.coerceIn(0, spine.lastIndex)
         wv.alpha = 0f
-        wv.loadUrl(Uri.fromFile(File(root, spine[index.coerceIn(0, spine.lastIndex)])).toString())
+        wv.loadUrl(urlFor(currentIndex))
     }
 
     fun js(code: String) {
@@ -214,6 +227,14 @@ R.goFraction=function(f){R.total=total();R.go(Math.round(f*(R.total-1)),false);}
 R.goAnchor=function(id){var e=document.getElementById(id);if(!e){R.go(0,false);return;}
  var x=e.getBoundingClientRect().left+getX();R.go(Math.floor(x/W()),false);};
 R.fraction=function(){return R.total>1?R.cur/(R.total-1):0;};
+(function(){var all=document.body?document.body.getElementsByTagName('*'):[];
+ for(var k=0;k<all.length;k++){if(getComputedStyle(all[k]).position==='fixed')all[k].style.position='static';}})();
+R.fixSparse=function(){if(R.sparseFixed)return;R.sparseFixed=true;var t=total();if(t<4)return;
+ var n=((document.body&&document.body.innerText)||'').replace(/\s+/g,' ').length;
+ if(n/t>=120)return;
+ var ss=document.styleSheets;for(var i=0;i<ss.length;i++){var o=ss[i].ownerNode;if(!o||o.id!=='__rs')ss[i].disabled=true;}
+ var els=document.body.querySelectorAll('[style]');
+ for(var j=0;j<els.length;j++){if(!(els[j].closest&&els[j].closest('svg')))els[j].removeAttribute('style');}};
 var sx=0,sy=0,st=0,down=false,moved=false,baseX=0;
 document.addEventListener('touchstart',function(e){if(e.touches.length>1){down=false;return;}
  if(anim){cancelAnimationFrame(anim);anim=null;}var t=e.touches[0];sx=t.clientX;sy=t.clientY;st=Date.now();
@@ -278,10 +299,78 @@ private class ReaderBridge(private val c: EpubController) {
     }
 }
 
+/**
+ * The unpacked book is served from a private https origin instead of file:// URLs. That keeps the
+ * book's fonts and styles loading (file:// pages can't load web fonts) and lets us choose how each
+ * chapter is parsed.
+ */
+private const val BOOK_HOST = "bookshelf.local"
+private const val BOOK_ORIGIN = "https://$BOOK_HOST/"
+
+private val VOID_TAGS = "area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr"
+private val SELF_CLOSING = Regex("<(?!(?:$VOID_TAGS)\\b)([A-Za-z][\\w:.-]*)(\\s[^<>]*?)?\\s*/>")
+
+private fun mimeFor(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
+    "xhtml", "xht" -> "application/xhtml+xml"
+    "html", "htm" -> "text/html"
+    "css" -> "text/css"
+    "js" -> "text/javascript"
+    "svg" -> "image/svg+xml"
+    "jpg", "jpeg" -> "image/jpeg"
+    "png" -> "image/png"
+    "gif" -> "image/gif"
+    "webp" -> "image/webp"
+    "ttf" -> "font/ttf"
+    "otf" -> "font/otf"
+    "woff" -> "font/woff"
+    "woff2" -> "font/woff2"
+    "xml", "opf", "ncx" -> "application/xml"
+    "mp3" -> "audio/mpeg"
+    "mp4", "m4v" -> "video/mp4"
+    else -> "application/octet-stream"
+}
+
+/** True if the bytes parse as XML. WebView shows only the part before the first XML error otherwise. */
+private fun isWellFormedXml(bytes: ByteArray): Boolean = try {
+    val p = android.util.Xml.newPullParser()
+    p.setFeature(org.xmlpull.v1.XmlPullParser.FEATURE_PROCESS_NAMESPACES, true)
+    p.setInput(bytes.inputStream(), null)
+    while (p.next() != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) Unit
+    true
+} catch (e: Exception) {
+    false
+}
+
 private class EpubClient(private val c: EpubController) : WebViewClient() {
+    /** Chapter path -> true if it has to be read as HTML because it isn't valid XML. */
+    private val asHtml = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val rootPath = c.root.canonicalPath + File.separator
+
+    override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+        val path = c.pathOf(request.url) ?: return null
+        val file = File(c.root, path)
+        if (!file.canonicalPath.startsWith(rootPath) || !file.isFile) {
+            return WebResourceResponse("text/plain", "utf-8", 404, "Not found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+        }
+        val mime = mimeFor(file.name)
+        if (mime != "application/xhtml+xml") {
+            return WebResourceResponse(mime, if (mime.startsWith("text/")) "utf-8" else null, FileInputStream(file))
+        }
+        // XHTML: strict XML parsing stops at the first error (an undefined entity like &nbsp;, a stray
+        // ampersand), which leaves only the first heading on screen. Such chapters are read as HTML.
+        val bytes = file.readBytes()
+        val html = asHtml.getOrPut(path) { !isWellFormedXml(bytes) }
+        if (!html) return WebResourceResponse(mime, null, ByteArrayInputStream(bytes))
+        val text = String(bytes, Charsets.UTF_8).replace(SELF_CLOSING) { m ->
+            "<${m.groupValues[1]}${m.groupValues[2]}></${m.groupValues[1]}>"
+        }
+        return WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(text.toByteArray(Charsets.UTF_8)))
+    }
+
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
         val uri = request.url
-        if (uri.scheme == "file") return false
+        if (c.pathOf(uri) != null) return false // a link inside the book
+        if (uri.scheme == "file" || uri.scheme == "about") return true
         runCatching { view.context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
         return true
     }
@@ -294,7 +383,9 @@ private class EpubClient(private val c: EpubController) : WebViewClient() {
         val frag = c.pendingFragment ?: url?.let { Uri.parse(it).fragment }
         val f = c.pendingFraction
         val restore = if (c.paged) {
-            if (frag != null) "__R.goAnchor(${JSONObject.quote(frag)});" else "__R.goFraction($f);"
+            // Pages that come out nearly empty mean the book's own styles fight the page layout; drop them.
+            "__R.fixSparse();" +
+                if (frag != null) "__R.goAnchor(${JSONObject.quote(frag)});" else "__R.goFraction($f);"
         } else {
             if (frag != null) "var e=document.getElementById(${JSONObject.quote(frag)});if(e)e.scrollIntoView();"
             else "window.scrollTo(0,(document.documentElement.scrollHeight-window.innerHeight)*$f);"
@@ -321,7 +412,20 @@ private fun buildCss(theme: ReaderTheme, font: ReaderFont, lineSpacing: Float, m
     append("table{max-width:100% !important;}")
     append("body{word-wrap:break-word;overflow-wrap:break-word;-webkit-tap-highlight-color:transparent;}")
     font.css?.let { append("body,p,li,div,span,blockquote{font-family:$it !important;}") }
+    // Book styles that fix a block's height or clip its overflow can hide everything after the first
+    // heading (the rest is cut off or pushed onto later pages). Let text blocks size to their content.
+    append("html,body{display:block !important;}")
+    append(
+        "div,section,article,aside,header,footer,main,nav,p,ul,ol,li,dl,dt,dd,blockquote,figcaption," +
+            "table,h1,h2,h3,h4,h5,h6,a,span{height:auto !important;min-height:0 !important;max-height:none !important;" +
+            "overflow:visible !important;}"
+    )
     if (paged) {
+        // Print page breaks become column breaks here and can leave pages almost empty; ignore them.
+        append(
+            "*{break-before:auto !important;break-after:auto !important;" +
+                "page-break-before:auto !important;page-break-after:auto !important;}"
+        )
         append("html{height:100vh !important;overflow:hidden !important;margin:0 !important;padding:0 !important;}")
         append(
             "body{height:100vh !important;width:100vw !important;max-width:none !important;margin:0 !important;" +
@@ -331,7 +435,7 @@ private fun buildCss(theme: ReaderTheme, font: ReaderFont, lineSpacing: Float, m
                 "column-fill:auto !important;overflow:visible !important;}"
         )
         append("img,svg,video{max-height:calc(100vh - 96px) !important;object-fit:contain;break-inside:avoid;}")
-        append("h1,h2,h3,h4{break-after:avoid;}")
+        append("h1,h2,h3,h4{break-after:avoid !important;page-break-after:avoid !important;}")
     } else {
         append("body{margin:0 !important;padding:24px ${margin}px 140px ${margin}px !important;}")
     }
@@ -436,7 +540,7 @@ private fun EpubReaderContent(vm: AppViewModel, book: Book, s: EpubState) {
                 WebView(ctx).apply {
                     setBackgroundColor(bg.toArgb())
                     settings.javaScriptEnabled = true
-                    settings.allowFileAccess = true
+                    settings.allowFileAccess = false // the book is served from its own https origin
                     settings.allowContentAccess = false
                     settings.domStorageEnabled = false
                     settings.setSupportZoom(false)
