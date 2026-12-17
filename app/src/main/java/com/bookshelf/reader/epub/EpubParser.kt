@@ -47,7 +47,30 @@ object EpubParser {
         val coverPath: String?,
         val ncxPath: String?,
         val navPath: String?,
+        /** The book's global rendition:layout ("reflowable" or "pre-paginated"). */
+        val layout: String = LAYOUT_REFLOWABLE,
+        /** Spine paths laid out as fixed pages (pre-paginated) rather than reflowed text. */
+        val fixedPages: Set<String> = emptySet(),
     )
+
+    const val LAYOUT_REFLOWABLE = "reflowable"
+    const val LAYOUT_FIXED = "pre-paginated"
+
+    /**
+     * True if a spine item is a fixed-layout page. [globalLayout] is the package's rendition:layout;
+     * [itemProperties] is the itemref's properties attribute, which can override it either way.
+     */
+    fun isPrePaginated(globalLayout: String?, itemProperties: String?): Boolean {
+        val props = itemProperties.orEmpty().split(' ', '\t', '\n').filter { it.isNotEmpty() }
+        if ("rendition:layout-pre-paginated" in props) return true
+        if ("rendition:layout-reflowable" in props) return false
+        return globalLayout?.trim()?.equals(LAYOUT_FIXED, ignoreCase = true) == true
+    }
+
+    /** Apple's display-options file marks older fixed-layout books that don't use rendition:layout. */
+    fun appleFixedLayout(displayOptionsXml: String?): Boolean =
+        displayOptionsXml != null &&
+            Regex("""name\s*=\s*["']fixed-layout["'][^>]*>\s*true""", RegexOption.IGNORE_CASE).containsMatchIn(displayOptionsXml)
 
     data class TocEntry(val title: String, val path: String, val fragment: String?, val depth: Int)
 
@@ -70,11 +93,15 @@ object EpubParser {
                 .firstOrNull { it.isFile && it.name.endsWith(".opf", ignoreCase = true) }
                 ?.relativeTo(root)?.invariantSeparatorsPath
             ?: throw IOException("This EPUB's table of contents file is missing or damaged.")
-        return try {
+        val pkg = try {
             File(root, opfPath).inputStream().use { parseOpf(it, opfPath) }
         } catch (e: Exception) {
             throw IOException("This EPUB's table of contents file is damaged.", e)
         }
+        if (pkg.layout != LAYOUT_REFLOWABLE || pkg.fixedPages.isNotEmpty()) return pkg
+        val apple = File(root, "META-INF/com.apple.ibooks.display-options.xml").takeIf { it.isFile && it.length() < 1_000_000 }
+            ?.let { runCatching { it.readText() }.getOrNull() }
+        return if (appleFixedLayout(apple)) pkg.copy(layout = LAYOUT_FIXED, fixedPages = pkg.spine.toSet()) else pkg
     }
 
     /**
@@ -183,8 +210,10 @@ object EpubParser {
         var coverId: String? = null
         var tocId: String? = null
         var inMetadata = false
+        var layout: String? = null
         val manifest = mutableListOf<ManifestItem>()
         val spineIds = mutableListOf<String>()
+        val spineProps = mutableListOf<String>()
 
         while (p.next() != XmlPullParser.END_DOCUMENT) {
             when (p.eventType) {
@@ -192,8 +221,15 @@ object EpubParser {
                     "metadata" -> inMetadata = true
                     "title" -> if (inMetadata && title == null) title = safeText(p)
                     "creator" -> if (inMetadata && author == null) author = safeText(p)
-                    "meta" -> if (p.getAttributeValue(null, "name") == "cover") {
-                        coverId = p.getAttributeValue(null, "content")
+                    "meta" -> when {
+                        p.getAttributeValue(null, "name") == "cover" -> coverId = p.getAttributeValue(null, "content")
+                        // EPUB 3: <meta property="rendition:layout">pre-paginated</meta>
+                        p.getAttributeValue(null, "property") == "rendition:layout" && p.getAttributeValue(null, "refines") == null ->
+                            layout = safeText(p)?.trim()
+                        // Older Kindle/EPUB 2 books: <meta name="fixed-layout" content="true"/>
+                        p.getAttributeValue(null, "name").equals("fixed-layout", true) &&
+                            p.getAttributeValue(null, "content").equals("true", true) && layout == null ->
+                            layout = LAYOUT_FIXED
                     }
                     "item" -> {
                         val href = p.getAttributeValue(null, "href")
@@ -209,7 +245,10 @@ object EpubParser {
                         }
                     }
                     "spine" -> tocId = p.getAttributeValue(null, "toc")
-                    "itemref" -> p.getAttributeValue(null, "idref")?.let { spineIds.add(it) }
+                    "itemref" -> p.getAttributeValue(null, "idref")?.let {
+                        spineIds.add(it)
+                        spineProps.add(p.getAttributeValue(null, "properties") ?: "")
+                    }
                 }
                 XmlPullParser.END_TAG -> if (p.name == "metadata") inMetadata = false
             }
@@ -228,6 +267,10 @@ object EpubParser {
             author = author,
             manifest = manifest,
             spine = spineIds.mapNotNull { byId[it]?.path },
+            layout = layout?.lowercase() ?: LAYOUT_REFLOWABLE,
+            fixedPages = spineIds.indices.mapNotNull { i ->
+                byId[spineIds[i]]?.path?.takeIf { isPrePaginated(layout, spineProps[i]) }
+            }.toSet(),
             coverPath = cover?.path,
             ncxPath = tocId?.let { byId[it]?.path }
                 ?: manifest.firstOrNull { it.mediaType == "application/x-dtbncx+xml" }?.path,

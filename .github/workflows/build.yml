@@ -35,6 +35,22 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease --stacktrace
+      - name: Unit tests
+        run: ./gradlew testReleaseUnitTest --stacktrace
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Fixed-layout render test (headless Chrome)
+        working-directory: tools/fixed-layout-test
+        run: |
+          npm install --no-audit --no-fund
+          python3 make_epub.py out/fixed-layout-test.epub
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" node render-test.mjs ../../app/build/reader-web out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fixed-layout-test
+          path: tools/fixed-layout-test/out
       - uses: actions/upload-artifact@v4
         with:
           name: BookShelf-apk

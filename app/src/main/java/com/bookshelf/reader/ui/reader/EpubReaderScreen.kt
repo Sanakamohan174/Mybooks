@@ -165,8 +165,15 @@ fun EpubReaderScreen(vm: AppViewModel, book: Book) {
 
 // ------------------------------------------------------------------ WebView glue
 
-private class EpubController(val root: File, val spine: List<String>) {
+private class EpubController(
+    val root: File,
+    val spine: List<String>,
+    /** Spine paths that are fixed-layout pages; they're shown whole, scaled to fit, with no reader styles. */
+    val fixedPages: Set<String> = emptySet(),
+) {
     var webView: WebView? = null
+    /** The reader's text size; fixed-layout pages always use 100 so their text stays where the page put it. */
+    var textZoom: Int = 100
     var css: String = ""
     var paged: Boolean = true
     var pendingFraction: Float = 0f
@@ -205,6 +212,8 @@ private class EpubController(val root: File, val spine: List<String>) {
         return EpubParser.resolvePath("", url.encodedPath ?: return null)
     }
 
+    fun isFixed(index: Int): Boolean = spine.getOrNull(index)?.let { it in fixedPages } == true
+
     fun indexOfUrl(url: String?): Int {
         val path = pathOf(url?.let { Uri.parse(it) }) ?: return -1
         return spine.indexOf(path)
@@ -215,7 +224,13 @@ private class EpubController(val root: File, val spine: List<String>) {
         pendingFraction = fraction.coerceIn(0f, 1f)
         pendingFragment = fragment
         currentIndex = index.coerceIn(0, spine.lastIndex)
-        addLog("load chapter ${currentIndex + 1}: ${spine[currentIndex]}")
+        val fixed = isFixed(currentIndex)
+        addLog("load chapter ${currentIndex + 1}: ${spine[currentIndex]}" + if (fixed) " (fixed layout)" else "")
+        wv.settings.textZoom = if (fixed) 100 else textZoom
+        // Fixed pages can be pinch-zoomed to read small print; reflowed text uses the text size instead.
+        wv.settings.setSupportZoom(fixed)
+        wv.settings.builtInZoomControls = fixed
+        wv.settings.displayZoomControls = false
         wv.alpha = 0f
         wv.loadUrl(urlFor(currentIndex))
     }
@@ -226,17 +241,19 @@ private class EpubController(val root: File, val spine: List<String>) {
 
     /** Re-applies styles (font size, theme…) and returns to the same spot in the chapter. */
     fun restyle(fraction: Float) {
+        if (isFixed(currentIndex)) return
         js(styleJs(css))
         webView?.postDelayed({ restore(fraction) }, 150)
     }
 
     fun restore(fraction: Float) {
+        if (isFixed(currentIndex)) return
         val f = fraction.coerceIn(0f, 1f)
         js(if (paged) "window.__R&&__R.goFraction($f)" else "window.scrollTo(0,(document.documentElement.scrollHeight-window.innerHeight)*$f)")
     }
 }
 
-private fun styleJs(css: String) =
+internal fun styleJs(css: String) =
     "(function(){var s=document.getElementById('__rs');if(!s){s=document.createElement('style');s.id='__rs';" +
         "(document.head||document.documentElement).appendChild(s);}s.textContent=${JSONObject.quote(css)};})();"
 
@@ -245,7 +262,7 @@ private fun styleJs(css: String) =
  * your finger, release snaps to the next/previous page with an eased slide; taps on the left/right
  * edge turn pages and a tap in the middle shows the menus. Reaching either end asks for the next chapter.
  */
-private const val PAGED_JS = """
+internal const val PAGED_JS = """
 (function(){
 if(window.__R){window.__R.go(window.__R.cur,false);return;}
 var R=window.__R={cur:0,total:1};
@@ -296,6 +313,47 @@ function tap(x,target){if(target&&target.closest&&target.closest('a'))return;
  var w=W();if(x<w*0.28)R.prev();else if(x>w*0.72)R.next();else ReaderBridge.onTap();}
 window.addEventListener('resize',function(){var f=R.fraction();setTimeout(function(){R.goFraction(f);},120);});
 window.addEventListener('load',function(){var f=R.fraction();R.goFraction(f);});
+})();
+"""
+
+/**
+ * Fixed-layout (pre-paginated) page: reads the page size from its viewport meta (or its SVG, first image
+ * or content), scales the whole page to fit the screen and centres it. Swipe or tap the sides to turn
+ * pages, tap the middle for the menus. Pinch zoom is left to the WebView.
+ */
+internal const val FIXED_JS = """
+(function(){
+if(window.__F){window.__F.fit();return;}
+var F=window.__F={};
+function num(re,s){var m=re.exec(s);return m?parseFloat(m[1]):0;}
+function dims(){var w=0,h=0,m=document.querySelector('meta[name="viewport"]');
+ if(m){var c=m.getAttribute('content')||'';w=num(/width\s*=\s*([0-9.]+)/i,c);h=num(/height\s*=\s*([0-9.]+)/i,c);}
+ if(!w||!h){var sv=document.querySelector('svg');var vb=sv&&sv.viewBox&&sv.viewBox.baseVal;
+  if(vb&&vb.width&&vb.height){w=vb.width;h=vb.height;}}
+ if(!w||!h){var im=document.images[0];if(im&&im.naturalWidth){w=im.naturalWidth;h=im.naturalHeight;}}
+ if(!w||!h){var b=document.body;w=Math.max(1,b.scrollWidth);h=Math.max(1,b.scrollHeight);}
+ return [w,h];}
+F.fit=function(){var b=document.body,de=document.documentElement;if(!b)return;
+ var d=dims(),w=d[0],h=d[1],vw=window.innerWidth,vh=window.innerHeight,s=Math.min(vw/w,vh/h);
+ de.style.margin='0';de.style.padding='0';de.style.overflow='hidden';de.style.width=vw+'px';de.style.height=vh+'px';
+ b.style.margin='0';b.style.width=w+'px';b.style.height=h+'px';b.style.overflow='hidden';
+ b.style.transformOrigin='0 0';
+ b.style.transform='translate('+((vw-w*s)/2)+'px,'+((vh-h*s)/2)+'px) scale('+s+')';
+ F.w=w;F.h=h;F.s=s;};
+window.addEventListener('resize',function(){F.fit();});
+window.addEventListener('load',function(){F.fit();});
+function zoomed(){return !!(window.visualViewport&&visualViewport.scale>1.05);}
+var sx=0,sy=0,st=0,down=false,multi=false;
+document.addEventListener('touchstart',function(e){if(e.touches.length>1){multi=true;down=false;return;}
+ multi=false;var t=e.touches[0];sx=t.clientX;sy=t.clientY;st=Date.now();down=true;},{passive:true});
+document.addEventListener('touchend',function(e){if(!down)return;down=false;if(multi)return;
+ var t=e.changedTouches[0],dx=t.clientX-sx,dy=t.clientY-sy,dt=Date.now()-st,w=window.innerWidth;
+ var tg=e.target;if(tg&&tg.closest&&tg.closest('a'))return;
+ if(zoomed()){if(Math.abs(dx)<10&&Math.abs(dy)<10&&dt<500)ReaderBridge.onTap();return;}
+ if(Math.abs(dx)>50&&Math.abs(dx)>Math.abs(dy)*1.5&&dt<800){ReaderBridge.onEdge(dx<0?1:-1);return;}
+ if(Math.abs(dx)<10&&Math.abs(dy)<10&&dt<500){
+  if(t.clientX<w*0.28)ReaderBridge.onEdge(-1);else if(t.clientX>w*0.72)ReaderBridge.onEdge(1);else ReaderBridge.onTap();}},
+ {passive:true});
 })();
 """
 
@@ -428,6 +486,18 @@ private class EpubClient(private val c: EpubController) : WebViewClient() {
         c.addLog("page finished: ${c.pathOf(url?.let { Uri.parse(it) }) ?: url}")
         val idx = c.indexOfUrl(url)
         if (idx >= 0) c.onChapterLoaded(idx)
+        if (idx >= 0 && c.isFixed(idx)) {
+            // A fixed-layout page: its own styles and positions are the design, so add none of ours.
+            view.evaluateJavascript(FIXED_JS, null)
+            view.evaluateJavascript(
+                "setTimeout(function(){try{__F.fit()}catch(e){console.error('reader: fit failed: '+e)}" +
+                    "ReaderBridge.onPage(0,1);ReaderBridge.onReady();},60);",
+                null
+            )
+            c.pendingFragment = null
+            c.pendingFraction = 0f
+            return
+        }
         view.evaluateJavascript(styleJs(c.css), null)
         view.evaluateJavascript(if (c.paged) PAGED_JS else SCROLL_JS, null)
         val frag = c.pendingFragment ?: url?.let { Uri.parse(it).fragment }
@@ -451,7 +521,7 @@ private class EpubClient(private val c: EpubController) : WebViewClient() {
 
 private fun hex(c: Long) = String.format("#%06X", c and 0xFFFFFF)
 
-private fun buildCss(theme: ReaderTheme, font: ReaderFont, lineSpacing: Float, margin: Int, paged: Boolean): String = buildString {
+internal fun buildCss(theme: ReaderTheme, font: ReaderFont, lineSpacing: Float, margin: Int, paged: Boolean): String = buildString {
     val bg = hex(theme.bg)
     val fg = hex(theme.fg)
     append("html,body{background:$bg !important;color:$fg !important;}")
@@ -525,7 +595,10 @@ private fun EpubReaderContent(vm: AppViewModel, book: Book, s: EpubState) {
     val bg = Color(theme.bg)
     val fg = Color(theme.fg)
 
-    val controller = remember { EpubController(s.root, spine).also { it.css = css; it.paged = paged } }
+    val controller = remember {
+        EpubController(s.root, spine, s.pkg.fixedPages).also { it.css = css; it.paged = paged; it.textZoom = zoom }
+    }
+    val fixedNow = spine.getOrNull(chapter)?.let { it in s.pkg.fixedPages } == true
 
     fun overall(ch: Int = chapter, f: Float = fraction) = ((ch + f.coerceIn(0f, 1f)) / spine.size).coerceIn(0f, 1f)
 
@@ -565,7 +638,9 @@ private fun EpubReaderContent(vm: AppViewModel, book: Book, s: EpubState) {
         }
     }
     LaunchedEffect(zoom) {
+        controller.textZoom = zoom
         val wv = controller.webView ?: return@LaunchedEffect
+        if (controller.isFixed(controller.currentIndex)) return@LaunchedEffect
         if (wv.settings.textZoom != zoom) {
             wv.settings.textZoom = zoom
             delay(200)
@@ -586,7 +661,7 @@ private fun EpubReaderContent(vm: AppViewModel, book: Book, s: EpubState) {
         val path = spine[chapter]
         s.toc.lastOrNull { it.path == path }?.title
             ?: s.toc.lastOrNull { e -> spine.indexOf(e.path).let { it in 0..chapter } }?.title
-            ?: "Section ${chapter + 1}"
+            ?: if (path in s.pkg.fixedPages) "Page ${chapter + 1}" else "Section ${chapter + 1}"
     }
 
     Box(Modifier.fillMaxSize().background(bg)) {
@@ -631,9 +706,10 @@ private fun EpubReaderContent(vm: AppViewModel, book: Book, s: EpubState) {
         )
 
         // Quiet page counter, like a printed book's folio.
-        if (!showBars && paged && pagesInChapter > 0) {
+        if (!showBars && (fixedNow || (paged && pagesInChapter > 0))) {
             Text(
-                "${pageInChapter + 1} / $pagesInChapter  ·  ${(overall() * 100).roundToInt()}%",
+                if (fixedNow) "${chapter + 1} / ${spine.size}"
+                else "${pageInChapter + 1} / $pagesInChapter  ·  ${(overall() * 100).roundToInt()}%",
                 color = fg.copy(alpha = 0.55f),
                 style = MaterialTheme.typography.labelSmall,
                 modifier = Modifier
@@ -705,7 +781,8 @@ private fun EpubReaderContent(vm: AppViewModel, book: Book, s: EpubState) {
                                 modifier = Modifier.weight(1f)
                             )
                             Text(
-                                if (paged && pagesInChapter > 0) "${pagesInChapter - pageInChapter - 1} pages left in chapter · ${(overall() * 100).roundToInt()}%"
+                                if (fixedNow) "Page ${chapter + 1} of ${spine.size}"
+                                else if (paged && pagesInChapter > 0) "${pagesInChapter - pageInChapter - 1} pages left in chapter · ${(overall() * 100).roundToInt()}%"
                                 else "${(overall() * 100).roundToInt()}%",
                                 style = MaterialTheme.typography.labelMedium
                             )
@@ -925,6 +1002,7 @@ private fun buildDebugInfo(
     line("Chapters missing after unpacking", s.missingChapters.size)
     s.missingChapters.take(20).forEach { append("  - ").append(it).append('\n') }
     line("Table of contents entries", s.toc.size)
+    line("Layout", "${s.pkg.layout} (${s.pkg.fixedPages.size} of ${s.pkg.spine.size} pages fixed)")
 
     append("\n--- Unpacking ---\n")
     val skippedFile = File(s.root, EpubParser.SKIPPED_FILE)
@@ -948,6 +1026,7 @@ private fun buildDebugInfo(
     val chFile = File(s.root, path)
     line("Index", "${chapter + 1} of ${s.pkg.spine.size}")
     line("Path", path)
+    line("Shown as", if (path in s.pkg.fixedPages) "fixed-layout page (scaled to fit)" else "reflowed text")
     line("Manifest media type", s.pkg.manifest.firstOrNull { it.path == path }?.mediaType)
     line("File exists", chFile.isFile)
     line("File size", "${chFile.length()} bytes")
