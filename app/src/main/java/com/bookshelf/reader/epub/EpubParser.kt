@@ -8,6 +8,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.util.zip.ZipFile
+import java.util.zip.ZipInputStream
 
 /** Minimal, dependency-free EPUB 2/3 reader: container, OPF, spine, cover and table of contents. */
 object EpubParser {
@@ -31,10 +32,89 @@ object EpubParser {
     fun readPackage(zip: ZipFile): EpubPackage {
         val opfPath = zip.getEntry("META-INF/container.xml")
             ?.let { e -> zip.getInputStream(e).use { runCatching { parseContainer(it) }.getOrNull() } }
+            ?.takeIf { zip.getEntry(it) != null }
             ?: zip.entries().asSequence().map { it.name }.firstOrNull { it.endsWith(".opf", ignoreCase = true) }
             ?: throw IOException("Not a valid EPUB (no package file)")
         val opfEntry = zip.getEntry(opfPath) ?: throw IOException("Missing $opfPath")
         return zip.getInputStream(opfEntry).use { parseOpf(it, opfPath) }
+    }
+
+    /** Reads the package from an extracted book folder, so a damaged zip entry elsewhere can't break it. */
+    fun readPackage(root: File): EpubPackage {
+        val opfPath = File(root, "META-INF/container.xml").takeIf { it.isFile }
+            ?.let { f -> runCatching { f.inputStream().use { parseContainer(it) } }.getOrNull() }
+            ?.takeIf { File(root, it).isFile }
+            ?: root.walkTopDown()
+                .firstOrNull { it.isFile && it.name.endsWith(".opf", ignoreCase = true) }
+                ?.relativeTo(root)?.invariantSeparatorsPath
+            ?: throw IOException("This EPUB's table of contents file is missing or damaged.")
+        return try {
+            File(root, opfPath).inputStream().use { parseOpf(it, opfPath) }
+        } catch (e: Exception) {
+            throw IOException("This EPUB's table of contents file is damaged.", e)
+        }
+    }
+
+    /**
+     * Title, author and cover for import. Tries ZipFile first, then a streaming read that ignores the
+     * central directory, so books that Android's strict ZipFile rejects still import with their metadata.
+     * Throws only when neither way can read the package file.
+     */
+    fun readMetadata(epub: File): Pair<EpubPackage, ByteArray?> {
+        val viaZip = runCatching {
+            ZipFile(epub).use { zip ->
+                val pkg = readPackage(zip)
+                pkg to runCatching { readCover(zip, pkg) }.getOrNull()
+            }
+        }.getOrNull()
+        if (viaZip != null) return viaZip
+
+        val small = streamRead(epub) { it == "META-INF/container.xml" || it.endsWith(".opf", ignoreCase = true) }
+        val opfPath = small["META-INF/container.xml"]
+            ?.let { bytes -> runCatching { bytes.inputStream().use { parseContainer(it) } }.getOrNull() }
+            ?.takeIf { it in small }
+            ?: small.keys.firstOrNull { it.endsWith(".opf", ignoreCase = true) }
+            ?: throw IOException("This EPUB is damaged: its table of contents file can't be read.")
+        val pkg = small.getValue(opfPath).inputStream().use { parseOpf(it, opfPath) }
+        val cover = pkg.coverPath?.let { path -> streamRead(epub) { it == path }[path] }
+        return pkg to cover
+    }
+
+    /** Reads matching entries by streaming the local headers. Entries that fail to inflate are left out. */
+    private fun streamRead(epub: File, want: (String) -> Boolean): Map<String, ByteArray> {
+        val result = LinkedHashMap<String, ByteArray>()
+        forEachStreamEntry(epub, want) { name, input ->
+            result[name] = input.readBytes()
+            true
+        }
+        return result
+    }
+
+    /**
+     * Walks the zip with ZipInputStream, which inflates each entry until the deflate stream ends instead of
+     * trusting the sizes in the central directory. [handle] reads one entry; if it throws, that entry is skipped.
+     * A damaged entry is skipped; reading stops only when the stream can't find the next entry.
+     */
+    private fun forEachStreamEntry(epub: File, want: (String) -> Boolean, handle: (String, InputStream) -> Boolean) {
+        try {
+            ZipInputStream(epub.inputStream().buffered()).use { zis ->
+                while (true) {
+                    val entry = try {
+                        zis.nextEntry
+                    } catch (e: Exception) {
+                        null
+                    } ?: break
+                    if (entry.isDirectory || !want(entry.name)) continue
+                    try {
+                        handle(entry.name, zis)
+                    } catch (e: Exception) {
+                        // Damaged entry: skip it and try the next one.
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            // Can't read the file as a stream at all; the caller decides what's missing.
+        }
     }
 
     private fun newParser(input: InputStream): XmlPullParser =
@@ -143,24 +223,58 @@ object EpubParser {
     fun readCover(zip: ZipFile, pkg: EpubPackage): ByteArray? =
         pkg.coverPath?.let { path -> zip.getEntry(path)?.let { e -> zip.getInputStream(e).use { it.readBytes() } } }
 
-    /** Unpacks the book so the WebView can load chapters, images and stylesheets directly. */
+    /**
+     * Unpacks the book so the WebView can load chapters, images and stylesheets directly.
+     * A damaged entry (often a font or picture) is skipped instead of failing the whole book.
+     * Anything ZipFile couldn't read is retried with a streaming read.
+     */
     fun extract(epub: File, dest: File) {
         dest.mkdirs()
         val root = dest.canonicalPath + File.separator
-        ZipFile(epub).use { zip ->
-            for (entry in zip.entries()) {
-                val out = File(dest, entry.name)
-                if (!out.canonicalPath.startsWith(root)) continue // zip-slip guard
-                if (entry.isDirectory) {
-                    out.mkdirs()
-                } else {
-                    out.parentFile?.mkdirs()
-                    zip.getInputStream(entry).use { input -> out.outputStream().use { input.copyTo(it) } }
+        fun target(name: String): File? = File(dest, name).takeIf { it.canonicalPath.startsWith(root) } // zip-slip guard
+
+        var needStream = false
+        try {
+            ZipFile(epub).use { zip ->
+                for (entry in zip.entries()) {
+                    val out = target(entry.name) ?: continue
+                    if (entry.isDirectory) {
+                        out.mkdirs()
+                        continue
+                    }
+                    try {
+                        out.parentFile?.mkdirs()
+                        zip.getInputStream(entry).use { input -> out.outputStream().use { input.copyTo(it) } }
+                    } catch (e: Exception) {
+                        out.delete()
+                        needStream = true
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            // ZipFile couldn't open the file or list its entries; read everything by streaming instead.
+            needStream = true
+        }
+
+        if (needStream) {
+            forEachStreamEntry(epub, { name -> target(name)?.isFile == false }) { name, input ->
+                val out = target(name) ?: return@forEachStreamEntry false
+                out.parentFile?.mkdirs()
+                try {
+                    out.outputStream().use { input.copyTo(it) }
+                    true
+                } catch (e: Exception) {
+                    // Keep what was readable of a chapter; drop partial pictures, fonts and the like.
+                    if (!(isTextDocument(name) && out.length() > 0)) out.delete()
+                    throw e
                 }
             }
         }
-        File(dest, ".complete").writeText("1")
+        File(dest, ".complete").writeText("2")
     }
+
+    private fun isTextDocument(name: String): Boolean =
+        name.substringAfterLast('.', "").lowercase() in setOf("xhtml", "html", "htm")
 
     fun readToc(root: File, pkg: EpubPackage): List<TocEntry> {
         pkg.navPath?.let { nav ->

@@ -20,6 +20,7 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.zip.ZipFile
+import java.util.zip.ZipInputStream
 
 class BookImporter(private val context: Context, private val repo: BookRepository) {
 
@@ -47,6 +48,11 @@ class BookImporter(private val context: Context, private val repo: BookRepositor
         val tmp = File(booksDir, "import-${UUID.randomUUID()}.tmp")
         val digest = MessageDigest.getInstance("SHA-256")
         val size = copyWithDigest(uri, tmp, digest) ?: return Result.Failed(name, "Can't open file")
+        val expected = reportedSize(uri)
+        if (expected != null && expected > 0 && size < expected) {
+            tmp.delete()
+            return Result.Failed(name, "The file didn't copy completely ($size of $expected bytes). Please try again.")
+        }
         val hash = digest.hex()
 
         repo.findByHash(hash)?.let {
@@ -71,14 +77,21 @@ class BookImporter(private val context: Context, private val repo: BookRepositor
 
         when (format) {
             BookFormat.PDF -> if (renderPdfCover(dest, coverFile)) cover = coverFile.path
-            BookFormat.EPUB -> runCatching {
-                ZipFile(dest).use { zip ->
-                    val pkg = EpubParser.readPackage(zip)
-                    pkg.title?.let { title = it }
-                    pkg.author?.let { author = it }
-                    val bytes = EpubParser.readCover(zip, pkg)
-                    if (bytes != null && saveCover(bytes, coverFile)) cover = coverFile.path
+            BookFormat.EPUB -> {
+                // Reject a file whose package can't be read by any means; other damage is handled when reading.
+                val (pkg, bytes) = try {
+                    EpubParser.readMetadata(dest)
+                } catch (e: Exception) {
+                    dest.delete()
+                    return Result.Failed(name, e.message ?: "This EPUB file is damaged")
                 }
+                if (pkg.spine.isEmpty()) {
+                    dest.delete()
+                    return Result.Failed(name, "This EPUB has no chapters listed")
+                }
+                pkg.title?.let { title = it }
+                pkg.author?.let { author = it }
+                if (bytes != null && runCatching { saveCover(bytes, coverFile) }.getOrDefault(false)) cover = coverFile.path
             }
             BookFormat.AUDIO -> Unit
         }
@@ -240,10 +253,31 @@ class BookImporter(private val context: Context, private val repo: BookRepositor
         return total
     }
 
+    /** File size as the provider reports it, if it does. */
+    private fun reportedSize(uri: Uri): Long? = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use {
+            if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null
+        }
+    }.getOrNull()
+
     private fun displayName(uri: Uri): String? = runCatching {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
             ?.use { if (it.moveToFirst()) it.getString(0) else null }
     }.getOrNull()
+
+    /** Entry names read from the local headers, for zips that Android's ZipFile won't open. */
+    private fun zipNamesByStreaming(file: File): List<String> {
+        val names = mutableListOf<String>()
+        runCatching {
+            ZipInputStream(file.inputStream().buffered()).use { zis ->
+                while (true) {
+                    val e = runCatching { zis.nextEntry }.getOrNull() ?: break
+                    names.add(e.name)
+                }
+            }
+        }
+        return names
+    }
 
     private fun detectFormat(file: File): BookFormat? {
         val head = ByteArray(1024)
@@ -252,13 +286,10 @@ class BookImporter(private val context: Context, private val repo: BookRepositor
         val text = String(head, 0, n, Charsets.ISO_8859_1)
         if (text.contains("%PDF-")) return BookFormat.PDF
         if (head[0] == 'P'.code.toByte() && head[1] == 'K'.code.toByte()) {
-            return runCatching {
-                ZipFile(file).use { z ->
-                    if (z.getEntry("META-INF/container.xml") != null ||
-                        z.entries().asSequence().any { it.name.endsWith(".opf", true) }
-                    ) BookFormat.EPUB else null
-                }
-            }.getOrNull()
+            val names = runCatching {
+                ZipFile(file).use { z -> z.entries().asSequence().map { it.name }.toList() }
+            }.getOrNull() ?: zipNamesByStreaming(file)
+            return if (names.any { it == "META-INF/container.xml" || it.endsWith(".opf", true) }) BookFormat.EPUB else null
         }
         return null
     }

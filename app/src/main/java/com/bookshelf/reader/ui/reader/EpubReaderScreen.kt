@@ -92,7 +92,6 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
-import java.util.zip.ZipFile
 import kotlin.math.floor
 import kotlin.math.roundToInt
 
@@ -112,8 +111,14 @@ fun EpubReaderScreen(vm: AppViewModel, book: Book) {
                     root.deleteRecursively()
                     EpubParser.extract(File(book.filePath), root)
                 }
-                val pkg = ZipFile(book.filePath).use { EpubParser.readPackage(it) }
-                if (pkg.spine.isEmpty()) throw IOException("This book has no readable chapters.")
+                val full = EpubParser.readPackage(root)
+                if (full.spine.isEmpty()) throw IOException("This book has no chapters listed.")
+                // Leave out chapters that couldn't be unpacked, so the rest of the book still opens.
+                val pkg = full.copy(spine = full.spine.filter { File(root, it).isFile })
+                if (pkg.spine.isEmpty()) {
+                    root.deleteRecursively()
+                    throw IOException("Every chapter in this file is damaged, so there's nothing to show.")
+                }
                 val toc = runCatching { EpubParser.readToc(root, pkg) }.getOrDefault(emptyList())
                 EpubState(root, pkg, toc)
             }
