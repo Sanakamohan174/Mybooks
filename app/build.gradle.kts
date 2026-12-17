@@ -70,4 +70,5 @@ dependencies {
     implementation("androidx.media3:media3-session:1.5.1")
     debugImplementation("androidx.compose.ui:ui-tooling")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303") // android.jar only has stubs of org.json
 }
