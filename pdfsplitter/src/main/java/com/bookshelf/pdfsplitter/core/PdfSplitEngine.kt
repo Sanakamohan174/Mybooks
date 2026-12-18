@@ -84,6 +84,108 @@ object PdfSplitEngine {
         return results
     }
 
+    /**
+     * Splits [source] in page order into files of at most [maxBytes] each (and at most
+     * [maxPages] pages, if set), putting as many pages in each file as fit.
+     *
+     * Sizes are measured, not guessed: each try is built and saved to [workDir], and the file
+     * that fits is what gets written, so every saved file is exactly the size that was checked.
+     * A page that is bigger than the limit on its own goes in a file by itself; its result is
+     * then over [maxBytes], and the caller can tell the person.
+     *
+     * [onPartSaved] runs after each file is written; [onProgress] gets (pages done, total pages).
+     */
+    fun splitBySize(
+        source: PDDocument,
+        maxBytes: Long,
+        maxPages: Int?,
+        workDir: File,
+        openOutput: (index: Int, part: OutputPart) -> OutputStream,
+        onPartSaved: (index: Int, result: PartResult) -> Unit = { _, _ -> },
+        onProgress: (pagesDone: Int, total: Int) -> Unit = { _, _ -> },
+        isCancelled: () -> Boolean = { false },
+        tempDir: File? = null,
+        titleFor: ((OutputPart) -> String)? = null,
+    ): List<PartResult> {
+        require(maxBytes > 0) { "maxBytes must be positive" }
+        require(maxPages == null || maxPages >= 1) { "maxPages must be at least 1" }
+        val total = source.numberOfPages
+        workDir.mkdirs()
+        val results = ArrayList<PartResult>()
+        var start = 1
+        var guess = 1
+        var tryNumber = 0
+        while (start <= total) {
+            if (isCancelled()) throw SplitCancelledException()
+            val cap = minOf(total - start + 1, maxPages ?: Int.MAX_VALUE)
+            var best: Pair<Int, File>? = null // most pages that fit, and that file
+            var single: File? = null // page `start` alone, when even that is over the limit
+
+            fun partOf(k: Int) = OutputPart((start until start + k).toList())
+
+            fun fits(k: Int): Boolean {
+                val part = partOf(k)
+                val file = File(workDir, "try-${tryNumber++}.pdf")
+                try {
+                    buildPart(source, part, isCancelled, tempDir, titleFor?.invoke(part)).use { doc ->
+                        file.outputStream().buffered().use { doc.save(it) }
+                    }
+                } catch (t: Throwable) {
+                    file.delete()
+                    throw t
+                }
+                val ok = file.length() <= maxBytes
+                when {
+                    ok && k > (best?.first ?: 0) -> { best?.second?.delete(); best = k to file }
+                    !ok && k == 1 -> { single?.delete(); single = file }
+                    else -> file.delete()
+                }
+                return ok
+            }
+
+            try {
+                // lo pages fit (0 = not even one), hi pages don't (cap + 1 = never tried).
+                var lo = 0
+                var hi = cap + 1
+                val first = guess.coerceIn(1, cap)
+                if (fits(first)) {
+                    lo = first
+                    while (lo < cap) {
+                        val next = minOf(cap, lo * 2)
+                        if (fits(next)) lo = next else { hi = next; break }
+                    }
+                } else {
+                    hi = first
+                    while (hi > 1) {
+                        val next = hi / 2
+                        if (fits(next)) { lo = next; break } else hi = next
+                    }
+                }
+                while (lo > 0 && hi - lo > 1) {
+                    val mid = (lo + hi) / 2
+                    if (fits(mid)) lo = mid else hi = mid
+                }
+
+                val count = if (lo == 0) 1 else lo
+                val chosen = if (lo == 0) single!! else best!!.second
+                val part = partOf(count)
+                val index = results.size
+                val bytes = chosen.length()
+                openOutput(index, part).use { out -> chosen.inputStream().use { it.copyTo(out) } }
+                val result = PartResult(part, count, bytes)
+                results += result
+                onPartSaved(index, result)
+                guess = count
+                start += count
+                onProgress(start - 1, total)
+            } finally {
+                best?.second?.delete()
+                single?.delete()
+            }
+        }
+        return results
+    }
+
     /** Builds one output document. The caller must save it before [source] is closed. */
     fun buildPart(
         source: PDDocument,

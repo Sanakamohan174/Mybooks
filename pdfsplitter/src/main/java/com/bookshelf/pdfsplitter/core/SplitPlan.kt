@@ -10,7 +10,15 @@ data class OutputPart(val pages: List<Int>) {
     val label: String get() = SplitPlan.compactLabel(pages)
 }
 
-enum class SplitMode { EVERY_PAGE, RANGES, EVERY_N, PICK }
+enum class SplitMode { EVERY_PAGE, RANGES, EVERY_N, PICK, BY_SIZE }
+
+/** Limits for splitting by size: every file at most [maxBytes], and at most [maxPages] pages if set. */
+data class SizeLimit(val maxBytes: Long, val maxPages: Int?)
+
+sealed class SizeLimitResult {
+    data class Ok(val limit: SizeLimit) : SizeLimitResult()
+    data class Error(val message: String) : SizeLimitResult()
+}
 
 /** Either the parts to write, or a message saying what is wrong with the input. */
 sealed class PlanResult {
@@ -162,4 +170,41 @@ object SplitPlan {
         if (start > end) return ItemResult.Error("\"$raw\" runs backwards. Write it as $end-$start.")
         return ItemResult.Ok(start..end)
     }
+
+    /** 1 MB here is 1,000,000 bytes, the same unit Android's file manager shows. */
+    const val MB = 1_000_000L
+
+    /**
+     * Reads the size limit typed as megabytes ("5", "4.5" or "4,5") and the optional page limit.
+     */
+    fun sizeLimit(pageCount: Int, mbText: String, pagesText: String): SizeLimitResult {
+        if (pageCount < 1) return SizeLimitResult.Error("This PDF has no pages.")
+        val mbRaw = mbText.trim().replace(',', '.')
+        if (mbRaw.isEmpty()) return SizeLimitResult.Error("Type the largest size each file can be, in MB.")
+        val mb = mbRaw.toDoubleOrNull()
+            ?: return SizeLimitResult.Error("\"${mbText.trim()}\" isn't a size. Type a number of MB, for example 5 or 2.5.")
+        if (mb < 0.1) return SizeLimitResult.Error("The size limit has to be at least 0.1 MB.")
+        if (mb > 100_000) return SizeLimitResult.Error("That size limit is too big.")
+        val pagesRaw = pagesText.trim()
+        val maxPages = if (pagesRaw.isEmpty()) null else {
+            val n = pagesRaw.toIntOrNull()
+                ?: return SizeLimitResult.Error("\"$pagesRaw\" isn't a page count. Leave it empty for no page limit.")
+            if (n < 1) return SizeLimitResult.Error("Each file needs at least 1 page.")
+            n
+        }
+        return SizeLimitResult.Ok(SizeLimit((mb * MB).toLong(), maxPages))
+    }
+
+    /** "5 MB", "2.5 MB". */
+    fun mbText(bytes: Long): String {
+        val mb = bytes.toDouble() / MB
+        val rounded = Math.round(mb * 100) / 100.0
+        val text = if (rounded == Math.floor(rounded)) rounded.toLong().toString() else rounded.toString()
+        return "$text MB"
+    }
+
+    /** "Each file up to 5 MB and 20 pages". */
+    fun describe(limit: SizeLimit): String =
+        "Each file up to ${mbText(limit.maxBytes)}" +
+            (limit.maxPages?.let { " and $it ${if (it == 1) "page" else "pages"}" } ?: "")
 }

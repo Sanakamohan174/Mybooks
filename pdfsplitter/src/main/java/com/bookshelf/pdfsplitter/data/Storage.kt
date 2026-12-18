@@ -11,7 +11,7 @@ import java.io.IOException
 import java.io.OutputStream
 
 /** A PDF the app wrote. */
-data class SavedFile(val uri: Uri, val name: String, val pages: Int, val bytes: Long)
+data class SavedFile(val uri: Uri, val name: String, val pages: Int, val bytes: Long, val overLimit: Boolean = false)
 
 /** Info about a PDF the person picked or shared. */
 data class PickedInfo(val displayName: String?, val size: Long?)

@@ -94,6 +94,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.bookshelf.pdfsplitter.core.PlanResult
+import com.bookshelf.pdfsplitter.core.SizeLimitResult
 import com.bookshelf.pdfsplitter.core.SplitMode
 import com.bookshelf.pdfsplitter.core.SplitPlan
 import com.bookshelf.pdfsplitter.data.SavedFile
@@ -249,6 +250,7 @@ private val modes = listOf(
     SplitMode.RANGES to "Page ranges",
     SplitMode.EVERY_N to "Every N pages",
     SplitMode.PICK to "Pick pages",
+    SplitMode.BY_SIZE to "By size",
 )
 
 @Composable
@@ -361,6 +363,31 @@ private fun ModeOptions(state: UiState, vm: SplitterViewModel) {
                 }
                 Hint("Tap pages to pick them, or type page numbers above.")
             }
+            SplitMode.BY_SIZE -> {
+                OutlinedTextField(
+                    value = state.maxMbText,
+                    onValueChange = vm::setMaxMb,
+                    label = { Text("Largest size of each file (MB)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = state.maxPagesText,
+                    onValueChange = vm::setMaxPages,
+                    label = { Text("Most pages in each file (optional)") },
+                    placeholder = { Text("No page limit") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Hint(
+                    "Keeps the pages in order and puts as many in each file as fit under the size. " +
+                        "With a page limit too, each file stays under both. A single page that's bigger " +
+                        "than the size limit gets a file of its own."
+                )
+            }
         }
     }
 }
@@ -418,9 +445,20 @@ private fun PageTile(page: Int, selected: Boolean, thumbnails: Thumbnails?, onCl
 @Composable
 private fun SplitBar(state: UiState, onSplit: () -> Unit) {
     val plan = state.plan
+    val bySize = state.mode == SplitMode.BY_SIZE
+    val sizeLimit = state.sizeLimit
     Surface(tonalElevation = 3.dp, shadowElevation = 6.dp) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp)) {
-            when (plan) {
+            if (bySize) when (sizeLimit) {
+                is SizeLimitResult.Ok -> Text(
+                    SplitPlan.describe(sizeLimit.limit) + ". The number of files depends on the pages' sizes.",
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                is SizeLimitResult.Error -> Text(sizeLimit.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            } else when (plan) {
                 is PlanResult.Ok -> Text(
                     "Pages: " + SplitPlan.describe(plan.parts),
                     style = MaterialTheme.typography.bodySmall,
@@ -432,10 +470,17 @@ private fun SplitBar(state: UiState, onSplit: () -> Unit) {
             }
             Spacer(Modifier.height(8.dp))
             val files = (plan as? PlanResult.Ok)?.parts?.size ?: 0
-            Button(onClick = onSplit, enabled = files > 0, modifier = Modifier.fillMaxWidth()) {
+            val enabled = if (bySize) sizeLimit is SizeLimitResult.Ok else files > 0
+            Button(onClick = onSplit, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Filled.CallSplit, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
-                Text(if (files <= 1) "Save 1 PDF" else "Split into $files PDFs")
+                Text(
+                    when {
+                        bySize -> "Split by size"
+                        files <= 1 -> "Save 1 PDF"
+                        else -> "Split into $files PDFs"
+                    }
+                )
             }
             Text(
                 "Saves to ${Storage.shownFolder(state.pdf?.baseName ?: "")}",
@@ -459,7 +504,10 @@ private fun WorkingScreen(screen: Screen.Working, onCancel: () -> Unit) {
             modifier = Modifier.fillMaxWidth(),
         )
         Spacer(Modifier.height(8.dp))
-        Text("Saved ${screen.done} of ${screen.total} files")
+        Text(
+            if (screen.byPages) "Done ${screen.done} of ${screen.total} pages"
+            else "Saved ${screen.done} of ${screen.total} files"
+        )
         Spacer(Modifier.height(24.dp))
         OutlinedButton(onClick = onCancel) {
             Icon(Icons.Filled.Close, contentDescription = null)
@@ -493,6 +541,10 @@ private fun DoneScreen(
                     Text(screen.folder, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
+            screen.note?.let { note ->
+                Spacer(Modifier.height(8.dp))
+                Text(note, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+            }
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = onShareAll) {
@@ -513,9 +565,10 @@ private fun DoneScreen(
                     Column(Modifier.weight(1f)) {
                         Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         Text(
-                            "${file.pages} ${if (file.pages == 1) "page" else "pages"} · ${Formatter.formatShortFileSize(context, file.bytes)}",
+                            "${file.pages} ${if (file.pages == 1) "page" else "pages"} · ${Formatter.formatShortFileSize(context, file.bytes)}" +
+                                if (file.overLimit) " · over the limit" else "",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = if (file.overLimit) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     IconButton(onClick = { onOpen(file) }) { Icon(Icons.Filled.OpenInNew, contentDescription = "Open") }

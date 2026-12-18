@@ -71,4 +71,20 @@ class SplitPlanTest {
         assertEquals("1–5; 6–10 and 1 more",
             SplitPlan.describe(listOf(OutputPart((1..5).toList()), OutputPart((6..10).toList()), OutputPart(listOf(11))), show = 2))
     }
+
+    @Test fun sizeLimit() {
+        fun ok(mb: String, pages: String = "") = (SplitPlan.sizeLimit(20, mb, pages) as SizeLimitResult.Ok).limit
+        fun err(mb: String, pages: String = "") = (SplitPlan.sizeLimit(20, mb, pages) as SizeLimitResult.Error).message
+        assertEquals(SizeLimit(5_000_000, null), ok("5"))
+        assertEquals(SizeLimit(2_500_000, null), ok("2.5"))
+        assertEquals(SizeLimit(2_500_000, 30), ok(" 2,5 ", "30"))
+        assertTrue(err("").contains("MB"))
+        assertTrue(err("abc").contains("isn't a size"))
+        assertTrue(err("0.05").contains("at least 0.1"))
+        assertTrue(err("5", "0").contains("at least 1"))
+        assertTrue(err("5", "x").contains("page count"))
+        assertEquals("Each file up to 2.5 MB and 30 pages", SplitPlan.describe(ok("2.5", "30")))
+        assertEquals("Each file up to 10 MB", SplitPlan.describe(ok("10")))
+        assertEquals("1.25 MB", SplitPlan.mbText(1_250_000))
+    }
 }

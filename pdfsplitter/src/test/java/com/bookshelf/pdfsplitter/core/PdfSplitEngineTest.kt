@@ -175,4 +175,71 @@ class PdfSplitEngineTest {
             }
         }
     }
+
+    private fun runBySize(src: File, maxBytes: Long, maxPages: Int? = null): List<Pair<File, PartResult>> {
+        val work = tmp.newFolder()
+        val outs = ArrayList<File>()
+        val saved = ArrayList<Int>()
+        var lastProgress = 0
+        val results = PdfSplitEngine.open(src).use { doc ->
+            PdfSplitEngine.splitBySize(
+                doc, maxBytes, maxPages, work,
+                openOutput = { i, _ -> tmp.root.resolve("size-${src.nameWithoutExtension}-$maxBytes-$maxPages-$i.pdf").also { outs += it }.outputStream() },
+                onPartSaved = { i, _ -> saved += i },
+                onProgress = { done, _ -> assertTrue(done > lastProgress); lastProgress = done },
+            )
+        }
+        assertEquals(results.indices.toList(), saved)
+        assertEquals(0, work.listFiles()!!.size) // tries are cleaned up
+        results.forEachIndexed { i, r ->
+            assertEquals(outs[i].length(), r.bytes)
+            assertEquals(r.part.pages, widths(outs[i]))
+        }
+        // Pages stay in order and every page is in exactly one file.
+        val total = PDDocument.load(src).use { it.numberOfPages }
+        assertEquals(total, lastProgress)
+        assertEquals((1..total).toList(), results.flatMap { it.part.pages })
+        return outs.zip(results)
+    }
+
+    @Test fun bySizeFillsEachFileUpToTheLimit() {
+        val src = makePdf(12)
+        // About 200 KB a page: three fit under 700 KB, four don't.
+        val parts = runBySize(src, 700_000)
+        assertEquals(listOf(3, 3, 3, 3), parts.map { it.second.pageCount })
+        parts.forEach { (f, _) -> assertTrue("${f.name} is ${f.length()} bytes", f.length() <= 700_000) }
+    }
+
+    @Test fun bySizeWithAPageLimitKeepsUnderBoth() {
+        val src = makePdf(11)
+        assertEquals(listOf(2, 2, 2, 2, 2, 1), runBySize(src, 700_000, maxPages = 2).map { it.second.pageCount })
+        assertEquals(listOf(3, 3, 3, 2), runBySize(src, 700_000, maxPages = 5).map { it.second.pageCount })
+    }
+
+    @Test fun bySizeGivesAnOversizedPageItsOwnFile() {
+        val src = makePdf(5)
+        val parts = runBySize(src, 150_000)
+        assertEquals(5, parts.size)
+        parts.forEach { (_, r) -> assertEquals(1, r.pageCount); assertTrue(r.bytes > 150_000) }
+    }
+
+    @Test fun bySizeKeepsASmallPdfInOneFile() {
+        val src = makePdf(6)
+        assertEquals(listOf(6), runBySize(src, 50 * SplitPlan.MB).map { it.second.pageCount })
+    }
+
+    @Test fun bySizeCanBeCancelled() {
+        val src = makePdf(8)
+        var calls = 0
+        try {
+            PdfSplitEngine.open(src).use { doc ->
+                PdfSplitEngine.splitBySize(doc, 700_000, null, tmp.newFolder(),
+                    openOutput = { _, _ -> java.io.ByteArrayOutputStream() },
+                    isCancelled = { ++calls > 5 })
+            }
+            fail("expected cancel")
+        } catch (e: SplitCancelledException) {
+            // expected
+        }
+    }
 }
