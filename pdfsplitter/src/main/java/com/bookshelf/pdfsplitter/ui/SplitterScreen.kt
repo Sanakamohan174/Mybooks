@@ -43,7 +43,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.CallSplit
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FolderOpen
@@ -67,6 +69,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -107,10 +111,19 @@ fun SplitterScreen(vm: SplitterViewModel) {
     val state by vm.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
+    var pickFor by rememberSaveable { mutableStateOf<Tool?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) vm.openPdf(uri)
+        if (uri != null) vm.openPdf(uri, pickFor)
     }
-    val pickPdf = { picker.launch(arrayOf("application/pdf")) }
+    val pickPdf = { tool: Tool? -> pickFor = tool; picker.launch(arrayOf("application/pdf")) }
+    val addPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.addPagesFrom(uri)
+    }
+    var askDiscard by remember { mutableStateOf<(() -> Unit)?>(null) }
+    /** Runs [action], first asking whether to drop edits that weren't saved. */
+    val leaveEditor = { action: () -> Unit ->
+        if (state.editor.changed) askDiscard = action else action()
+    }
 
     LaunchedEffect(state.message) {
         state.message?.let {
@@ -121,18 +134,22 @@ fun SplitterScreen(vm: SplitterViewModel) {
 
     when (state.screen) {
         is Screen.Done -> BackHandler { vm.backToReady() }
-        Screen.Ready -> BackHandler { vm.reset() }
+        Screen.Ready -> BackHandler { leaveEditor { vm.reset() } }
         else -> {}
     }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("PDF Splitter") },
+                title = {
+                    val name = state.pdf?.displayName
+                    Text(if (name != null && state.screen == Screen.Ready) name else "PDF Splitter",
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                },
                 navigationIcon = {
                     if (state.screen is Screen.Ready || state.screen is Screen.Done) {
                         IconButton(onClick = {
-                            if (state.screen is Screen.Done) vm.backToReady() else vm.reset()
+                            if (state.screen is Screen.Done) vm.backToReady() else leaveEditor { vm.reset() }
                         }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
                     }
                 },
@@ -140,7 +157,11 @@ fun SplitterScreen(vm: SplitterViewModel) {
         },
         snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = {
-            if (state.screen == Screen.Ready) SplitBar(state, onSplit = vm::split)
+            if (state.screen == Screen.Ready) when (state.tool) {
+                Tool.SPLIT -> SplitBar(state, onSplit = vm::split)
+                Tool.EDIT -> EditBar(state, onSave = vm::saveEdits)
+                Tool.READ -> {}
+            }
         },
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
@@ -155,19 +176,55 @@ fun SplitterScreen(vm: SplitterViewModel) {
                     HomeScreen(onPick = pickPdf)
                     PasswordDialog(screen, onSubmit = vm::submitPassword, onDismiss = vm::reset)
                 }
-                Screen.Ready -> ReadyScreen(state, vm, onChange = pickPdf)
+                Screen.Ready -> Column(Modifier.fillMaxSize()) {
+                    val tools = Tool.entries
+                    TabRow(selectedTabIndex = tools.indexOf(state.tool)) {
+                        tools.forEach { tool ->
+                            Tab(
+                                selected = state.tool == tool,
+                                onClick = { vm.setTool(tool) },
+                                text = { Text(toolLabel(tool)) },
+                                icon = { Icon(toolIcon(tool), contentDescription = null) },
+                            )
+                        }
+                    }
+                    Box(Modifier.weight(1f)) {
+                        when (state.tool) {
+                            Tool.READ -> ReaderScreen(state, vm.thumbnails)
+                            Tool.SPLIT -> ReadyScreen(state, vm, onChange = { leaveEditor { pickPdf(null) } })
+                            Tool.EDIT -> EditorScreen(state, vm, onAddPages = { addPicker.launch(arrayOf("application/pdf")) })
+                        }
+                    }
+                }
                 is Screen.Working -> WorkingScreen(screen, onCancel = vm::cancel)
                 is Screen.Done -> DoneScreen(
                     screen,
-                    onOpen = { openPdf(context, it.uri) },
+                    onOpen = { vm.openPdf(it.uri, Tool.READ) },
+                    onOpenElsewhere = { openPdf(context, it.uri) },
                     onShare = { share(context, listOf(it.uri)) },
                     onShareAll = { share(context, screen.files.map { it.uri }) },
                     onAgain = vm::backToReady,
-                    onNew = { vm.reset(); pickPdf() },
+                    onNew = { vm.reset(); pickPdf(null) },
                 )
             }
         }
     }
+
+    askDiscard?.let { action ->
+        DiscardDialog(onDiscard = { askDiscard = null; action() }, onKeep = { askDiscard = null })
+    }
+}
+
+private fun toolLabel(tool: Tool) = when (tool) {
+    Tool.READ -> "Read"
+    Tool.SPLIT -> "Split"
+    Tool.EDIT -> "Edit"
+}
+
+private fun toolIcon(tool: Tool) = when (tool) {
+    Tool.READ -> Icons.AutoMirrored.Filled.MenuBook
+    Tool.SPLIT -> Icons.Filled.CallSplit
+    Tool.EDIT -> Icons.Filled.Edit
 }
 
 @Composable
@@ -180,32 +237,51 @@ private fun Centered(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun HomeScreen(onPick: () -> Unit) {
+private fun HomeScreen(onPick: (Tool) -> Unit) {
     Centered {
         Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(112.dp)) {
             Box(contentAlignment = Alignment.Center) {
-                Icon(Icons.Filled.CallSplit, contentDescription = null, modifier = Modifier.size(56.dp),
+                Icon(Icons.Filled.PictureAsPdf, contentDescription = null, modifier = Modifier.size(56.dp),
                     tint = MaterialTheme.colorScheme.onPrimaryContainer)
             }
         }
         Spacer(Modifier.height(24.dp))
-        Text("Split a PDF", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+        Text("Read, split and edit PDFs", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center)
         Spacer(Modifier.height(8.dp))
         Text(
-            "Break a PDF into single pages, page ranges or equal parts, or pull out just the pages you need. " +
+            "Read a PDF, break it into smaller files, or turn, move, remove and mark up its pages. " +
                 "Everything happens on your phone.",
             textAlign = TextAlign.Center,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.height(28.dp))
-        Button(onClick = onPick, contentPadding = PaddingValues(horizontal = 28.dp, vertical = 14.dp)) {
-            Icon(Icons.Filled.FolderOpen, contentDescription = null)
-            Spacer(Modifier.width(8.dp))
-            Text("Choose a PDF")
+        Tool.entries.forEach { tool ->
+            val label = when (tool) {
+                Tool.READ -> "Read a PDF"
+                Tool.SPLIT -> "Split a PDF"
+                Tool.EDIT -> "Edit a PDF"
+            }
+            if (tool == Tool.READ) {
+                Button(onClick = { onPick(tool) }, modifier = Modifier.fillMaxWidth(0.8f),
+                    contentPadding = PaddingValues(vertical = 14.dp)) {
+                    Icon(toolIcon(tool), contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(label)
+                }
+            } else {
+                OutlinedButton(onClick = { onPick(tool) }, modifier = Modifier.fillMaxWidth(0.8f),
+                    contentPadding = PaddingValues(vertical = 14.dp)) {
+                    Icon(toolIcon(tool), contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(label)
+                }
+            }
+            Spacer(Modifier.height(10.dp))
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(6.dp))
         Text(
-            "Files are saved to ${Storage.shownFolder("…")}",
+            "New files are saved to ${Storage.shownFolder("…")}",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -405,7 +481,7 @@ private fun Hint(text: String) {
 @Composable
 private fun PageTile(page: Int, selected: Boolean, thumbnails: Thumbnails?, onClick: () -> Unit) {
     val widthPx = with(LocalDensity.current) { 120.dp.roundToPx() }
-    val bitmap by produceState<Bitmap?>(initialValue = thumbnails?.cached(page), page, thumbnails) {
+    val bitmap by produceState<Bitmap?>(initialValue = thumbnails?.cached(page, widthPx), page, thumbnails) {
         if (value == null && thumbnails != null) value = thumbnails.render(page, widthPx)
     }
     val border = if (selected) BorderStroke(3.dp, MaterialTheme.colorScheme.primary)
@@ -497,7 +573,7 @@ private fun SplitBar(state: UiState, onSplit: () -> Unit) {
 @Composable
 private fun WorkingScreen(screen: Screen.Working, onCancel: () -> Unit) {
     Centered {
-        Text("Splitting…", style = MaterialTheme.typography.titleLarge)
+        Text(screen.title, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
         Spacer(Modifier.height(16.dp))
         LinearProgressIndicator(
             progress = { if (screen.total == 0) 0f else screen.done.toFloat() / screen.total },
@@ -521,6 +597,7 @@ private fun WorkingScreen(screen: Screen.Working, onCancel: () -> Unit) {
 private fun DoneScreen(
     screen: Screen.Done,
     onOpen: (SavedFile) -> Unit,
+    onOpenElsewhere: (SavedFile) -> Unit,
     onShare: (SavedFile) -> Unit,
     onShareAll: () -> Unit,
     onAgain: () -> Unit,
@@ -535,7 +612,8 @@ private fun DoneScreen(
                 Spacer(Modifier.width(12.dp))
                 Column {
                     Text(
-                        "Saved ${screen.files.size} ${if (screen.files.size == 1) "PDF" else "PDFs"}",
+                        if (screen.edited) "Saved your edited PDF"
+                        else "Saved ${screen.files.size} ${if (screen.files.size == 1) "PDF" else "PDFs"}",
                         style = MaterialTheme.typography.titleLarge,
                     )
                     Text(screen.folder, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -543,19 +621,25 @@ private fun DoneScreen(
             }
             screen.note?.let { note ->
                 Spacer(Modifier.height(8.dp))
-                Text(note, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+                Text(note, style = MaterialTheme.typography.bodyMedium,
+                    color = if (screen.edited) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error)
             }
             Spacer(Modifier.height(12.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = onShareAll) {
                     Icon(Icons.Filled.Share, contentDescription = null)
                     Spacer(Modifier.width(6.dp))
                     Text(if (screen.files.size == 1) "Share" else "Share all")
                 }
-                OutlinedButton(onClick = onAgain) { Text("Split again") }
+                OutlinedButton(onClick = onAgain) { Text(if (screen.edited) "Keep editing" else "Split again") }
                 OutlinedButton(onClick = onNew) { Text("New PDF") }
             }
-            Spacer(Modifier.height(8.dp))
+            Text(
+                "Tap a file to read it here.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 8.dp),
+            )
         }
         items(screen.files, key = { it.uri.toString() }) { file ->
             Card(Modifier.fillMaxWidth().clickable { onOpen(file) }) {
@@ -571,7 +655,7 @@ private fun DoneScreen(
                             color = if (file.overLimit) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    IconButton(onClick = { onOpen(file) }) { Icon(Icons.Filled.OpenInNew, contentDescription = "Open") }
+                    IconButton(onClick = { onOpenElsewhere(file) }) { Icon(Icons.Filled.OpenInNew, contentDescription = "Open in another app") }
                     IconButton(onClick = { onShare(file) }) { Icon(Icons.Filled.Share, contentDescription = "Share") }
                 }
             }

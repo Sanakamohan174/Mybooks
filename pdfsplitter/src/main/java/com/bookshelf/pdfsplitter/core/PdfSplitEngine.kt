@@ -37,7 +37,7 @@ object PdfSplitEngine {
 
     private const val MAIN_MEMORY_BYTES = 48L * 1024 * 1024
 
-    private fun memory(tempDir: File?): MemoryUsageSetting =
+    internal fun memory(tempDir: File?): MemoryUsageSetting =
         MemoryUsageSetting.setupMixed(MAIN_MEMORY_BYTES).apply { if (tempDir != null) setTempDir(tempDir) }
 
     /** Opens [file]. Throws [PasswordNeededException] when a password is needed or wrong. */
@@ -214,17 +214,7 @@ object PdfSplitEngine {
             for (number in part.pages) {
                 if (isCancelled()) throw SplitCancelledException()
                 val sourcePage = source.getPage(number - 1)
-                val copy = dest.importPage(sourcePage)
-                // importPage keeps boxes and rotation; inherited resources need copying by hand.
-                if (sourcePage.resources != null && !sourcePage.cosObject.containsKey(COSName.RESOURCES)) {
-                    copy.resources = sourcePage.resources
-                }
-                copy.cropBox = PDRectangle(sourcePage.cropBox.cosArray)
-                copy.mediaBox = PDRectangle(sourcePage.mediaBox.cosArray)
-                copy.rotation = sourcePage.rotation
-                // Article beads point at other pages; they'd pull the whole book in.
-                copy.cosObject.removeItem(COSName.B)
-                pruneResources(copy)
+                val copy = copyPage(dest, sourcePage)
                 pageMap[sourcePage.cosObject] = copy
                 copies += copy
             }
@@ -234,6 +224,22 @@ object PdfSplitEngine {
             dest.close()
             throw t
         }
+    }
+
+    /** Adds a copy of [sourcePage] (from any document) to the end of [dest]. */
+    internal fun copyPage(dest: PDDocument, sourcePage: PDPage): PDPage {
+        val copy = dest.importPage(sourcePage)
+        // importPage keeps boxes and rotation; inherited resources need copying by hand.
+        if (sourcePage.resources != null && !sourcePage.cosObject.containsKey(COSName.RESOURCES)) {
+            copy.resources = sourcePage.resources
+        }
+        copy.cropBox = PDRectangle(sourcePage.cropBox.cosArray)
+        copy.mediaBox = PDRectangle(sourcePage.mediaBox.cosArray)
+        copy.rotation = sourcePage.rotation
+        // Article beads point at other pages; they'd pull the whole book in.
+        copy.cosObject.removeItem(COSName.B)
+        pruneResources(copy)
+        return copy
     }
 
     private val FORM = COSName.getPDFName("Form")
@@ -305,7 +311,7 @@ object PdfSplitEngine {
      * annotation outside this part removed. Without this, one link or form field can make a
      * one-page file carry the whole original document.
      */
-    private fun fixAnnotations(page: PDPage, pageMap: IdentityHashMap<COSDictionary, PDPage>) {
+    internal fun fixAnnotations(page: PDPage, pageMap: IdentityHashMap<COSDictionary, PDPage>) {
         val annots = page.cosObject.getDictionaryObject(COSName.ANNOTS) as? COSArray ?: return
         val originals = ArrayList<COSDictionary>()
         for (i in 0 until annots.size()) {

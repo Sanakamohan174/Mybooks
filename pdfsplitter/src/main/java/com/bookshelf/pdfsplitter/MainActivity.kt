@@ -41,6 +41,6 @@ class MainActivity : ComponentActivity() {
                 else @Suppress("DEPRECATION") intent.getParcelableExtra(Intent.EXTRA_STREAM)
             else -> null
         }
-        if (uri != null) viewModel.openPdf(uri)
+        if (uri != null) viewModel.openPdf(uri, com.bookshelf.pdfsplitter.ui.Tool.READ)
     }
 }
