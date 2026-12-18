@@ -34,9 +34,9 @@ jobs:
           BOOKSHELF_KEY_PASSWORD: ${{ secrets.BOOKSHELF_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease --stacktrace
+          ./gradlew :app:assembleRelease --stacktrace
       - name: Unit tests
-        run: ./gradlew testReleaseUnitTest --stacktrace
+        run: ./gradlew :app:testReleaseUnitTest --stacktrace
       - uses: actions/setup-node@v4
         with:
           node-version: 20
