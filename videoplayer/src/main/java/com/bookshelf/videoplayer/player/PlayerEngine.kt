@@ -142,7 +142,8 @@ object PlayerEngine {
         queue = items
         index = start.coerceIn(0, items.lastIndex)
         val open = { openCurrent(startAtMs, null) }
-        if (waitForSurface && layout == null) pendingOpen = open else open()
+        // Wait for this screen's own video view: a closing player screen may still have its view attached.
+        if (waitForSurface && (layout == null || layout?.context !== context)) pendingOpen = open else open()
     }
 
     private fun openCurrent(startAtMs: Long?, hwOverride: Boolean?) {
@@ -252,17 +253,23 @@ object PlayerEngine {
 
     fun attachView(l: VLCVideoLayout) {
         if (layout === l && viewsAttached) return
+        val switching = viewsAttached && layout !== l
         player?.let { if (viewsAttached) it.detachViews() }
         viewsAttached = false
         layout = l
         player?.let { attachTo(it, l) }
-        if (videoDisabled) {
+        val open = pendingOpen
+        pendingOpen = null
+        if (open != null) {
+            videoDisabled = false
+            open()
+            return
+        }
+        if (videoDisabled || (switching && player?.isPlaying == true)) {
+            // Make VLC open a new picture output on the new view.
+            if (!videoDisabled) player?.setVideoTrackEnabled(false)
             player?.setVideoTrackEnabled(true)
             videoDisabled = false
-        }
-        pendingOpen?.let {
-            pendingOpen = null
-            it()
         }
     }
 

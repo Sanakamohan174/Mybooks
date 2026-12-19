@@ -32,8 +32,20 @@ class FormatPlaybackTest {
         "sample_mpeg2_mp2.ts",         // MPEG-TS, MPEG-2 video, MP2 audio
     )
 
+    companion object {
+        private var warmedUp = false
+    }
+
     @Before
     fun setUp() {
+        if (!warmedUp) {
+            // The emulator's sound system can take a while to wake up for the very first video.
+            warmedUp = true
+            open("long_h264.mp4")
+            runCatching { TestSupport.waitFor(40_000, "warm-up") { it.timeMs >= 800 } }
+            UiDevice.getInstance(TestSupport.instrumentation).pressBack()
+            Thread.sleep(1500)
+        }
         ResumeStore.clearHistory()
         AppSettings.leaveMode = LeaveMode.PAUSE
         AppSettings.hardwareDecoding = true
