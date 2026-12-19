@@ -80,6 +80,16 @@ object TestSupport {
         app.contentResolver.openOutputStream(uri)?.use { small.compress(Bitmap.CompressFormat.JPEG, 72, it) }
     }
 
+    /** Closes the emulator's own "... isn't responding" dialogs, which have nothing to do with the app. */
+    fun dismissSystemDialogs() {
+        val device = androidx.test.uiautomator.UiDevice.getInstance(instrumentation)
+        repeat(3) {
+            if (!device.hasObject(androidx.test.uiautomator.By.textContains("isn't responding"))) return
+            device.findObject(androidx.test.uiautomator.By.text("Wait"))?.click()
+            Thread.sleep(500)
+        }
+    }
+
     private fun motion(downTime: Long, action: Int, x: Float, y: Float): MotionEvent =
         MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, x, y, 0).apply { source = InputDevice.SOURCE_TOUCHSCREEN }
 

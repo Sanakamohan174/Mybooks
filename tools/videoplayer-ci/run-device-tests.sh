@@ -5,6 +5,9 @@ mkdir -p ci-out/screens
 adb logcat -c || true
 # Skip Android's one-time "Viewing full screen" hint: it covers the player and swallows test taps.
 adb shell settings put secure immersive_mode_confirmations confirmed || true
+# The slow CI emulator sometimes reports its own launcher as not responding; don't let that dialog cover the app.
+adb shell settings put global hide_error_dialogs 1 || true
+adb shell settings put global anr_show_background 0 || true
 ./gradlew :videoplayer:connectedDebugAndroidTest --stacktrace
 status=$?
 adb pull /sdcard/Download/cine-ci ci-out/screens/ || true

@@ -40,6 +40,7 @@ class PlayerGestureTest {
         )
         TestSupport.waitFor(25_000, "long video to play") { it.timeMs >= 1_000 && it.hasVideo }
         Thread.sleep(4200) // let the screen settle after turning to landscape, and the controls hide
+        TestSupport.dismissSystemDialogs()
     }
 
     @After

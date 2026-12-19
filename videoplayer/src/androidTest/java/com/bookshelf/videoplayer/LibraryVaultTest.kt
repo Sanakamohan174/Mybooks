@@ -61,12 +61,14 @@ class LibraryVaultTest {
     private fun launchMain() {
         ctx.startActivity(Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
         device.wait(Until.hasObject(By.pkg(ctx.packageName).depth(0)), 5_000)
+        TestSupport.dismissSystemDialogs()
     }
 
     @Test
     fun libraryShowsFoldersAndVideos() {
         launchMain()
         val folder = device.wait(Until.findObject(By.text("CineTest")), 10_000)
+        if (folder == null) TestSupport.screenshot("FAILED_library")
         assertNotNull("folder appears in the library", folder)
         TestSupport.screenshot("library_folders")
         folder.click()
@@ -95,7 +97,9 @@ class LibraryVaultTest {
 
         // The lock screen asks for the PIN, then shows the video.
         launchMain()
-        device.wait(Until.findObject(By.desc("Private folder")), 10_000)!!.click()
+        val lockIcon = device.wait(Until.findObject(By.desc("Private folder")), 10_000)
+        if (lockIcon == null) TestSupport.screenshot("FAILED_private_entry")
+        lockIcon!!.click()
         assertNotNull(device.wait(Until.findObject(By.text("Enter your PIN")), 5_000))
         TestSupport.screenshot("private_pin")
         for (d in "2468") device.findObject(By.text(d.toString())).click()
