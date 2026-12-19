@@ -128,6 +128,13 @@ object PlayerEngine {
     val currentQueue: List<QueueItem> get() = queue
     val currentIndex: Int get() = index
 
+    /** Debug builds log who stopped or started playback (helps the device tests explain failures). */
+    private fun trace(what: String) {
+        if (!::app.isInitialized) return
+        val debuggable = (app.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (debuggable) android.util.Log.d("CineEngine", what, Throwable("trace"))
+    }
+
     private inline fun update(f: (PlayerState) -> PlayerState) {
         _state.value = f(_state.value)
     }
@@ -148,6 +155,7 @@ object PlayerEngine {
 
     private fun openCurrent(startAtMs: Long?, hwOverride: Boolean?) {
         val item = queue.getOrNull(index) ?: return
+        trace("open ${item.title} at $startAtMs")
         val vlc = ensureLib()
         val mp = ensurePlayer(vlc)
         val media = try {
@@ -472,6 +480,7 @@ object PlayerEngine {
 
     /** Stops playback and lets go of the file, keeping VLC ready for the next video. */
     fun stop() {
+        trace("stop")
         saveProgress()
         pendingOpen = null
         main.removeCallbacks(sleepRunnable)
@@ -488,6 +497,7 @@ object PlayerEngine {
 
     /** Frees VLC completely (about 30 MB of memory). */
     fun release() {
+        trace("release")
         stop()
         player?.let {
             if (viewsAttached) safeDetach(it)

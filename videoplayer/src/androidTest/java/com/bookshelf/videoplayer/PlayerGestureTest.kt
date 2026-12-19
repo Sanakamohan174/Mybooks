@@ -77,7 +77,7 @@ class PlayerGestureTest {
         Thread.sleep(1200)
         val after = now()
         // A 60 s video: one screen width = 60 s, so half a width is about 30 s.
-        assertTrue("swipe right should seek forward ~30 s: $before -> $after", after - before in 20_000..40_000)
+        assertTrue("swipe right should seek forward ~30 s: $before -> $after (${PlayerEngine.state.value})", after - before in 20_000..40_000)
     }
 
     @Test
