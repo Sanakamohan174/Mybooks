@@ -249,7 +249,7 @@ class PlayerActivity : ComponentActivity() {
 
     private fun updatePipParams(s: PlayerState) {
         if (!pipSupported) return
-        val key = listOf(s.isPlaying, s.videoWidth, s.videoHeight, AppSettings.leaveMode)
+        val key = listOf(s.isPlaying, s.videoWidth, s.videoHeight, s.voutCount, AppSettings.leaveMode)
         if (key == lastPipKey) return
         lastPipKey = key
         runCatching { setPictureInPictureParams(pipParams(s)) }

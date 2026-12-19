@@ -4,6 +4,11 @@ on:
   push:
   workflow_dispatch:
 
+# A newer push replaces a build still running for the same branch.
+concurrency:
+  group: video-player-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
