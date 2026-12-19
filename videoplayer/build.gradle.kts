@@ -6,7 +6,7 @@ plugins {
 
 android {
     namespace = "com.bookshelf.videoplayer"
-    compileSdk = 35
+    compileSdk = 36 // libVLC 3.7.8 asks for 36; targetSdk stays 35
 
     defaultConfig {
         applicationId = "com.bookshelf.videoplayer"
