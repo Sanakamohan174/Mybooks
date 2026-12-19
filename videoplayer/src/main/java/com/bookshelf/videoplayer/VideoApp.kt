@@ -11,5 +11,6 @@ class VideoApp : Application() {
         ResumeStore.init(this)
         com.bookshelf.videoplayer.data.PrivateVault.init(this)
         com.bookshelf.videoplayer.player.PlayerEngine.init(this)
+        com.bookshelf.videoplayer.player.PlayerEngine.warmUpFontCache(this)
     }
 }

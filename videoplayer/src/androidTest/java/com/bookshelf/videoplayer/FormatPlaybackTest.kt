@@ -80,7 +80,7 @@ class FormatPlaybackTest {
     @Test
     fun tracksAndExternalSubtitles() {
         open("sample_h264_ac3_aac_sub.mkv")
-        TestSupport.waitFor(25_000, "mkv to play") { it.timeMs >= 1_000 && it.hasVideo }
+        TestSupport.waitFor(40_000, "mkv to play") { it.item?.title == "sample_h264_ac3_aac_sub.mkv" && it.timeMs >= 1_000 && it.hasVideo }
         var audio = 0
         var subs = 0
         TestSupport.instrumentation.runOnMainSync {
@@ -121,8 +121,10 @@ class FormatPlaybackTest {
     fun softwareDecoderAlsoPlays() {
         AppSettings.hardwareDecoding = false
         open("sample_hevc_aac.mp4")
-        val s = TestSupport.waitFor(25_000, "software decoding") { it.error != null || (it.timeMs >= 1_500 && it.hasVideo) }
+        val s = TestSupport.waitFor(40_000, "software decoding") {
+            it.item?.title == "sample_hevc_aac.mp4" && (it.error != null || (it.timeMs >= 1_500 && it.hasVideo))
+        }
         assertNull(s.error)
-        assertTrue(!s.hwDecoding)
+        assertTrue("decoder should be software", !s.hwDecoding)
     }
 }

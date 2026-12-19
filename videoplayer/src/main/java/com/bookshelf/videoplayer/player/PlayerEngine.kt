@@ -105,6 +105,24 @@ object PlayerEngine {
         if (!::app.isInitialized) app = context.applicationContext
     }
 
+    /**
+     * VLC builds a font cache the first time it shows subtitles, which can hold up the first video for
+     * many seconds. Build it once in the background right after install instead.
+     */
+    fun warmUpFontCache(context: Context) {
+        init(context)
+        val prefs = app.getSharedPreferences("vlc", Context.MODE_PRIVATE)
+        if (prefs.getInt("fontcache", 0) == LibVLC.FONT_CONFIG_VERSION) return
+        Thread {
+            runCatching {
+                val lib = LibVLC(app, arrayListOf("--no-audio"))
+                lib.buildFontCache()
+                lib.release()
+                prefs.edit().putInt("fontcache", LibVLC.FONT_CONFIG_VERSION).apply()
+            }
+        }.apply { name = "vlc-font-cache"; priority = Thread.MIN_PRIORITY }.start()
+    }
+
     val hasMedia: Boolean get() = _state.value.item != null && player != null
 
     val currentQueue: List<QueueItem> get() = queue
