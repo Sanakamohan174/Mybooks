@@ -227,7 +227,7 @@ object PlayerEngine {
         if (existing != null && key == libOptionsKey) return existing
         // Options changed (for example subtitle size): start a fresh VLC instance.
         player?.let { p ->
-            if (viewsAttached) p.detachViews()
+            if (viewsAttached) safeDetach(p)
             viewsAttached = false
             p.setEventListener(null)
             p.release()
@@ -254,7 +254,7 @@ object PlayerEngine {
     fun attachView(l: VLCVideoLayout) {
         if (layout === l && viewsAttached) return
         val switching = viewsAttached && layout !== l
-        player?.let { if (viewsAttached) it.detachViews() }
+        if (viewsAttached) safeDetach(player)
         viewsAttached = false
         layout = l
         player?.let { attachTo(it, l) }
@@ -273,6 +273,19 @@ object PlayerEngine {
         }
     }
 
+    /**
+     * libVLC's TextureView code can throw while detaching if Android already destroyed the view's
+     * surface (seen when the screen closes after background play). Nothing is left to clean up then.
+     */
+    private fun safeDetach(p: MediaPlayer?) {
+        if (p == null) return
+        try {
+            p.detachViews()
+        } catch (t: Throwable) {
+            android.util.Log.w("PlayerEngine", "detachViews failed", t)
+        }
+    }
+
     private fun attachTo(p: MediaPlayer, l: VLCVideoLayout) {
         // TextureView so the picture can be pinch-zoomed and panned like the rest of the screen.
         p.attachViews(l, null, true, true)
@@ -282,7 +295,7 @@ object PlayerEngine {
 
     fun detachView(l: VLCVideoLayout) {
         if (layout !== l) return
-        if (viewsAttached) player?.detachViews()
+        if (viewsAttached) safeDetach(player)
         viewsAttached = false
         layout = null
     }
@@ -477,7 +490,7 @@ object PlayerEngine {
     fun release() {
         stop()
         player?.let {
-            if (viewsAttached) it.detachViews()
+            if (viewsAttached) safeDetach(it)
             it.setEventListener(null)
             it.release()
         }
