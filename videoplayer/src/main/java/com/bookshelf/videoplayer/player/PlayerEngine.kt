@@ -63,8 +63,11 @@ data class PlayerState(
     /** Changes whenever audio, video or subtitle tracks change. */
     val tracksVersion: Int = 0,
     val openCount: Int = 0,
+    /** Number of video outputs VLC opened (1 while a picture is shown, even before its size is known). */
+    val voutCount: Int = 0,
 ) {
-    val hasVideo: Boolean get() = videoWidth > 0 && videoHeight > 0
+    val hasSize: Boolean get() = videoWidth > 0 && videoHeight > 0
+    val hasVideo: Boolean get() = hasSize || voutCount > 0
 }
 
 /**
@@ -500,7 +503,7 @@ object PlayerEngine {
                     val t = event.timeChanged
                     update { it.copy(timeMs = t) }
                     // Some streams (MPEG-2 in .ts) only learn the picture size after decoding starts.
-                    if (!_state.value.hasVideo && SystemClock.uptimeMillis() - lastSizeTry > 1000) {
+                    if (!_state.value.hasSize && SystemClock.uptimeMillis() - lastSizeTry > 1000) {
                         lastSizeTry = SystemClock.uptimeMillis()
                         readVideoSize()
                     }
@@ -514,7 +517,12 @@ object PlayerEngine {
                     publishSession()
                 }
                 MediaPlayer.Event.Buffering -> update { it.copy(buffering = event.buffering < 100f) }
-                MediaPlayer.Event.Vout, MediaPlayer.Event.ESAdded, MediaPlayer.Event.ESDeleted, MediaPlayer.Event.ESSelected -> {
+                MediaPlayer.Event.Vout -> {
+                    val n = event.voutCount
+                    update { it.copy(voutCount = n, tracksVersion = it.tracksVersion + 1) }
+                    readVideoSize()
+                }
+                MediaPlayer.Event.ESAdded, MediaPlayer.Event.ESDeleted, MediaPlayer.Event.ESSelected -> {
                     readVideoSize()
                     update { it.copy(tracksVersion = it.tracksVersion + 1) }
                 }

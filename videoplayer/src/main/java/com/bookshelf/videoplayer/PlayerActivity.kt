@@ -173,7 +173,7 @@ class PlayerActivity : ComponentActivity() {
             else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
         // Turn the screen to match the video, once per video, like MX Player's auto rotation.
-        if (s.hasVideo && orientedForOpen != s.openCount && !inPip.value) {
+        if (s.hasSize && orientedForOpen != s.openCount && !inPip.value) {
             orientedForOpen = s.openCount
             requestedOrientation = if (PipMath.isLandscape(s.videoWidth, s.videoHeight))
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT

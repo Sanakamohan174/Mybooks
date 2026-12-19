@@ -64,8 +64,8 @@ class FormatPlaybackTest {
                     it.item?.title == name && (it.error != null || (it.timeMs >= 1_500 && it.hasVideo) || it.ended)
                 }
                 assertNull("$name: ${s.error}", s.error)
-                assertTrue("$name: no picture size (${s.videoWidth}x${s.videoHeight})", s.hasVideo)
-                android.util.Log.i("CineTest", "PLAYED $name ${s.videoWidth}x${s.videoHeight} t=${s.timeMs} hw=${s.hwDecoding}")
+                assertTrue("$name: no picture (${s.videoWidth}x${s.videoHeight}, outputs ${s.voutCount})", s.hasVideo)
+                android.util.Log.i("CineTest", "PLAYED $name ${s.videoWidth}x${s.videoHeight} vout=${s.voutCount} t=${s.timeMs} hw=${s.hwDecoding}")
                 TestSupport.instrumentation.runOnMainSync { PlayerEngine.pause() }
                 TestSupport.screenshot("format_" + name.substringBefore('.'))
             } catch (e: Throwable) {
