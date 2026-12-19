@@ -51,6 +51,9 @@ class PlayerActivity : ComponentActivity() {
         private const val PIP_TOGGLE = 2
         private const val PIP_FORWARD = 3
 
+        /** The newest player screen. An older one that is still closing must not pause or free the engine. */
+        private var current: PlayerActivity? = null
+
         // The list to play is handed over in memory: a folder can hold hundreds of videos.
         private var pendingQueue: List<QueueItem>? = null
         private var pendingIndex = 0
@@ -67,7 +70,7 @@ class PlayerActivity : ComponentActivity() {
     /** Set by the player screen so volume keys move the same volume (and boost) as the swipe. */
     var volumeKeyHandler: ((up: Boolean) -> Unit)? = null
 
-    private var lastPipKey: Triple<Boolean, Int, Int>? = null
+    private var lastPipKey: List<Any>? = null
     private var orientedForOpen = -1
     private var secureOn = false
     private var keepOnOn = false
@@ -89,6 +92,7 @@ class PlayerActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         PlayerEngine.init(this)
+        current = this
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.attributes = window.attributes.apply {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -118,6 +122,8 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        current = this
+        PlayerEngine.onPlaybackFinished = { finishPlayer() }
         setIntent(intent)
         handleIntent(intent)
     }
@@ -243,7 +249,7 @@ class PlayerActivity : ComponentActivity() {
 
     private fun updatePipParams(s: PlayerState) {
         if (!pipSupported) return
-        val key = Triple(s.isPlaying, s.videoWidth, s.videoHeight)
+        val key = listOf(s.isPlaying, s.videoWidth, s.videoHeight, AppSettings.leaveMode)
         if (key == lastPipKey) return
         lastPipKey = key
         runCatching { setPictureInPictureParams(pipParams(s)) }
@@ -258,15 +264,14 @@ class PlayerActivity : ComponentActivity() {
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         val s = PlayerEngine.state.value
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S &&
-            AppSettings.leaveMode == LeaveMode.PIP && s.isPlaying && s.hasVideo
-        ) enterPip()
+        // Android 12+ can enter on its own (auto-enter), but asking here also covers a leave mode changed mid-video.
+        if (AppSettings.leaveMode == LeaveMode.PIP && s.isPlaying && s.hasVideo && !isInPictureInPictureMode) enterPip()
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         inPip.value = isInPictureInPictureMode
-        if (!isInPictureInPictureMode && lifecycle.currentState == Lifecycle.State.CREATED) {
+        if (!isInPictureInPictureMode && lifecycle.currentState == Lifecycle.State.CREATED && current === this) {
             // The picture-in-picture window was swiped away: stop, like closing the player.
             PlayerEngine.stop()
             finishAndRemoveTask()
@@ -288,13 +293,16 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        current = this
+        lastPipKey = null
+        updatePipParams(PlayerEngine.state.value)
         if (PlaybackService.running) PlaybackService.stop(this)
         if (!PlayerEngine.hasMedia && intent?.action == ACTION_RESUME_UI) finish()
     }
 
     override fun onPause() {
         super.onPause()
-        if (!isFinishing && !isChangingConfigurations && !isInPictureInPictureMode &&
+        if (current === this && !isFinishing && !isChangingConfigurations && !isInPictureInPictureMode &&
             AppSettings.leaveMode == LeaveMode.BACKGROUND && PlayerEngine.isPlaying
         ) {
             // Started while the screen is still visible: Android allows that, and keeps it going after.
@@ -304,19 +312,22 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        if (isChangingConfigurations || isFinishing) return
+        if (isChangingConfigurations || isFinishing || current !== this) return
         if (PlaybackService.running) PlayerEngine.disableVideo() else PlayerEngine.pause()
     }
 
     override fun onDestroy() {
         unregisterReceiver(pipReceiver)
-        if (isFinishing) {
-            if (AppSettings.rememberBrightness) {
-                val b = window.attributes.screenBrightness
-                if (b > 0f) AppSettings.savedBrightness = b
+        if (current === this) {
+            if (isFinishing) {
+                if (AppSettings.rememberBrightness) {
+                    val b = window.attributes.screenBrightness
+                    if (b > 0f) AppSettings.savedBrightness = b
+                }
+                if (!PlaybackService.running) PlayerEngine.release()
+                PlayerEngine.onPlaybackFinished = null
             }
-            if (!PlaybackService.running) PlayerEngine.release()
-            PlayerEngine.onPlaybackFinished = null
+            current = null
         }
         super.onDestroy()
     }

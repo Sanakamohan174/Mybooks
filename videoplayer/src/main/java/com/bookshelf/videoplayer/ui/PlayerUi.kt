@@ -103,6 +103,7 @@ class PlayerUi(private val activity: PlayerActivity, private val scope: Coroutin
         val zone = GestureMath.tapZone(fractionX)
         val streaking = zone != 0 && zone == tapStreakZone && now < tapStreakUntil
         val isDouble = now - lastTapAt < DOUBLE_TAP_MS && singleTapJob?.isActive == true
+        android.util.Log.d("CineGesture", "tap zone=$zone double=$isDouble streak=$streaking gap=${now - lastTapAt}")
         lastTapAt = now
         if (streaking || isDouble) {
             singleTapJob?.cancel()

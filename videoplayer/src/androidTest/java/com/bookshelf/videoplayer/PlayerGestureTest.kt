@@ -58,6 +58,7 @@ class PlayerGestureTest {
         TestSupport.doubleTap(w * 0.85f, h * 0.5f)
         Thread.sleep(700)
         val after = now()
+        if (after - before !in 8_000..14_000) TestSupport.screenshot("FAILED_double_tap")
         assertTrue("double tap right should jump about 10 s: $before -> $after", after - before in 8_000..14_000)
         TestSupport.screenshot("gesture_double_tap")
         Thread.sleep(900)
@@ -108,6 +109,7 @@ class PlayerGestureTest {
     fun tapShowsControlsAndLockBlocksGestures() {
         TestSupport.tap(w * 0.5f, h * 0.5f)
         val lock = device.wait(Until.findObject(By.desc("Lock screen")), 3_000)
+        if (lock == null) TestSupport.screenshot("FAILED_tap_controls")
         assertNotNull("a tap shows the controls", lock)
         TestSupport.screenshot("player_controls")
         lock.click()
@@ -131,6 +133,8 @@ class PlayerGestureTest {
         TestSupport.instrumentation.runOnMainSync { PlayerEngine.play() }
         Thread.sleep(500)
         device.pressHome()
+        Thread.sleep(1500)
+        TestSupport.screenshot("pip_after_home")
         TestSupport.waitUntil(6_000, "picture-in-picture") {
             val a = TestSupport.activity<PlayerActivity>()
             var pip = false

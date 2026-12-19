@@ -263,6 +263,7 @@ private fun GestureLayer(ui: PlayerUi) {
                         }
                         if (mode > 0) change.consume()
                     }
+                    android.util.Log.d("CineGesture", "gesture end mode=$mode moved=$moved at=${down.position}")
                     when (mode) {
                         1 -> ui.onSeekEnd()
                         4 -> ui.onZoomEnd()

@@ -70,6 +70,7 @@ class FormatPlaybackTest {
                 TestSupport.screenshot("format_" + name.substringBefore('.'))
             } catch (e: Throwable) {
                 android.util.Log.e("CineTest", "FAILED $name: ${e.message}")
+                TestSupport.screenshot("format_FAILED_" + name.substringBefore('.'))
                 failures += "$name: ${e.message}"
             }
         }

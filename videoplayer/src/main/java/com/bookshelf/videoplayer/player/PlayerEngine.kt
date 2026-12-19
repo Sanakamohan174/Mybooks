@@ -90,6 +90,7 @@ object PlayerEngine {
     private var queue: List<QueueItem> = emptyList()
     private var index = 0
     private var lastSavedAt = 0L
+    private var lastSizeTry = 0L
 
     private val _state = MutableStateFlow(PlayerState())
     val state: StateFlow<PlayerState> get() = _state
@@ -498,6 +499,11 @@ object PlayerEngine {
                 MediaPlayer.Event.TimeChanged -> {
                     val t = event.timeChanged
                     update { it.copy(timeMs = t) }
+                    // Some streams (MPEG-2 in .ts) only learn the picture size after decoding starts.
+                    if (!_state.value.hasVideo && SystemClock.uptimeMillis() - lastSizeTry > 1000) {
+                        lastSizeTry = SystemClock.uptimeMillis()
+                        readVideoSize()
+                    }
                     if (kotlin.math.abs(t - lastSavedAt) > 5_000) {
                         lastSavedAt = t
                         saveProgress()
@@ -517,12 +523,28 @@ object PlayerEngine {
     }
 
     private fun readVideoSize() {
-        val vt = player?.currentVideoTrack ?: return
-        if (vt.width <= 0 || vt.height <= 0) return
-        val rotated = vt.orientation == IMedia.VideoTrack.Orientation.LeftBottom ||
-            vt.orientation == IMedia.VideoTrack.Orientation.RightTop
-        val w = PipMath.displayWidth(vt.width, vt.sarNum, vt.sarDen)
-        val h = vt.height
+        val p = player ?: return
+        var vt: IMedia.VideoTrack? = p.currentVideoTrack
+        if (vt == null || vt.width <= 0 || vt.height <= 0) {
+            // Fall back to the media's own track list.
+            val media = p.media
+            if (media != null) {
+                for (i in 0 until media.trackCount) {
+                    val t = media.getTrack(i)
+                    if (t is IMedia.VideoTrack && t.width > 0 && t.height > 0) {
+                        vt = t
+                        break
+                    }
+                }
+                media.release()
+            }
+        }
+        val track = vt ?: return
+        if (track.width <= 0 || track.height <= 0) return
+        val rotated = track.orientation == IMedia.VideoTrack.Orientation.LeftBottom ||
+            track.orientation == IMedia.VideoTrack.Orientation.RightTop
+        val w = PipMath.displayWidth(track.width, track.sarNum, track.sarDen)
+        val h = track.height
         update { if (rotated) it.copy(videoWidth = h, videoHeight = w) else it.copy(videoWidth = w, videoHeight = h) }
     }
 
