@@ -287,7 +287,7 @@ class PlayerUi(private val activity: PlayerActivity, private val scope: Coroutin
     }
 
     companion object {
-        const val DOUBLE_TAP_MS = 260L
+        const val DOUBLE_TAP_MS = 300L // Android's standard double-tap window
         const val STREAK_MS = 700L
 
         val ASPECTS = listOf(

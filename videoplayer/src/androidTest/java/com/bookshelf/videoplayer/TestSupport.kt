@@ -90,11 +90,18 @@ object TestSupport {
         instrumentation.uiAutomation.injectInputEvent(motion(t, MotionEvent.ACTION_UP, x, y), true)
     }
 
-    /** Two quick taps, closer together than the player's double-tap window. */
+    /** Two quick taps, well inside the player's double-tap window (sent without waiting, as a finger would). */
     fun doubleTap(x: Float, y: Float) {
-        tap(x, y)
-        Thread.sleep(90)
-        tap(x, y)
+        val ua = instrumentation.uiAutomation
+        val t1 = SystemClock.uptimeMillis()
+        ua.injectInputEvent(motion(t1, MotionEvent.ACTION_DOWN, x, y), false)
+        Thread.sleep(30)
+        ua.injectInputEvent(motion(t1, MotionEvent.ACTION_UP, x, y), false)
+        Thread.sleep(70)
+        val t2 = SystemClock.uptimeMillis()
+        ua.injectInputEvent(motion(t2, MotionEvent.ACTION_DOWN, x, y), false)
+        Thread.sleep(30)
+        ua.injectInputEvent(motion(t2, MotionEvent.ACTION_UP, x, y), true)
     }
 
     fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, steps: Int = 20) {
