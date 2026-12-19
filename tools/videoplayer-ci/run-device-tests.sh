@@ -12,6 +12,7 @@ adb shell settings put global anr_show_background 0 || true
 status=$?
 adb pull /sdcard/Download/cine-ci ci-out/screens/ || true
 adb logcat -d -v time > ci-out/logcat-full.txt || true
-grep -A12 -E "CineEngine|CineTest|CineGesture|AndroidRuntime|FATAL|libvlc decoder|libvlc demux|VLC.*error" ci-out/logcat-full.txt | tail -400 > ci-out/logcat-filtered.txt || true
+grep -E "CineTest|CineGesture|AndroidRuntime|FATAL|libvlc decoder|libvlc demux|VLC.*error" ci-out/logcat-full.txt | tail -400 > ci-out/logcat-filtered.txt || true
+grep -A8 "CineEngine" ci-out/logcat-full.txt | grep -E "CineEngine|at com.bookshelf" | tail -300 > ci-out/engine-trace.txt || true
 echo "device tests exit code: $status"
 exit $status

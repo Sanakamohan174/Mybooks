@@ -16,6 +16,12 @@ for xml in glob.glob("videoplayer/build/outputs/androidTest-results/connected/**
             if fail:
                 print("   " + fail.group(1)[:1500].replace("\n", "\n   "))
 
+trace = os.path.join(out, "engine-trace.txt")
+if os.path.exists(trace):
+    print("=====ENGINE TRACE=====")
+    print(open(trace, encoding="utf-8", errors="replace").read()[-30000:])
+    print("=====END ENGINE TRACE=====")
+
 path = os.path.join(out, "logcat-filtered.txt")
 if os.path.exists(path):
     print("=====LOGCAT=====")
