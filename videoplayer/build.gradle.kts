@@ -89,7 +89,13 @@ dependencies {
     implementation("androidx.media:media:1.7.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     // VLC's playback engine: MKV, AVI, WMV, FLV, TS, HEVC, AC3/DTS audio, ASS subtitles and more.
-    implementation("org.videolan.android:libvlc-all:3.7.8")
+    // Its pom asks for kotlin-stdlib 2.2 (this project builds with Kotlin 2.0) and the old legacy-support
+    // bundle; libVLC's own classes are Java and only use androidx annotation/lifecycle/collection/core.
+    implementation("org.videolan.android:libvlc-all:3.7.8") {
+        exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib")
+        exclude(group = "androidx.legacy", module = "legacy-support-v4")
+    }
+    implementation("androidx.lifecycle:lifecycle-livedata-core:2.8.7")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
