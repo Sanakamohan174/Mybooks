@@ -58,11 +58,15 @@ class DeviceTest {
 
     /** Finds [text], scrolling the screen up a few times if it is below the fold. */
     private fun clickScrolling(text: String) {
-        repeat(5) {
-            val o = device.findObject(By.text(text))
-            if (o != null) { o.click(); device.waitForIdle(); Thread.sleep(500); return }
-            device.swipe(device.displayWidth / 2, device.displayHeight * 3 / 4, device.displayWidth / 2, device.displayHeight / 4, 20)
-            Thread.sleep(500)
+        repeat(6) {
+            val o = device.wait(Until.findObject(By.text(text)), 2500)
+            if (o != null) {
+                try { o.click(); device.waitForIdle(); Thread.sleep(500); return } catch (_: androidx.test.uiautomator.StaleObjectException) {}
+            } else {
+                device.swipe(device.displayWidth / 2, device.displayHeight * 3 / 4, device.displayWidth / 2, device.displayHeight / 4, 30)
+                device.waitForIdle()
+                Thread.sleep(800)
+            }
         }
         throw AssertionError("not on screen even after scrolling: $text")
     }
