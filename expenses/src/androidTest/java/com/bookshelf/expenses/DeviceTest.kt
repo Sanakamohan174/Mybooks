@@ -32,6 +32,11 @@ class DeviceTest {
     private val device = UiDevice.getInstance(inst)
     private val repo get() = Repository.get(ctx)
 
+    /** A screenshot of whatever was on screen when a test failed. */
+    @get:org.junit.Rule val onFail = object : org.junit.rules.TestWatcher() {
+        override fun failed(e: Throwable?, description: org.junit.runner.Description) { shot("zz-failed-" + description.methodName) }
+    }
+
     private fun shot(name: String) {
         inst.uiAutomation.executeShellCommand("mkdir -p /data/local/tmp/spendsplit-ci").close()
         Thread.sleep(600)
@@ -99,10 +104,8 @@ class DeviceTest {
         }
         ctx.startActivity(Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
         see("SpendSplit")
-        see("Swiggy")
         shot("01-home")
-
-        click("Swiggy")
+        clickScrolling("Swiggy")
         see("Split with friends")
         shot("02-detail")
         click("Split with friends")
