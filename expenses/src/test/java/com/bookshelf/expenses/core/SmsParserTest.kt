@@ -22,6 +22,8 @@ class SmsParserTest {
     private val cases = listOf(
         Case("VM-HDFCBK", "Sent Rs.500.00\nFrom HDFC Bank A/C *1234\nTo SWIGGY\nOn 12/01/24\nRef 401234567890\nNot You?\nCall 18002586161/SMS BLOCK UPI to 7308080808",
             50000, TxnType.DEBIT, "Swiggy", "1234", "401234567890", PayMode.UPI),
+        Case("VM-HDFCBK", "Sent Rs.600.00 From HDFC Bank A/C *1234 To SWIGGY On 12/01/24 Ref 401234567890 Not You? Call 18002586161",
+            60000, TxnType.DEBIT, "Swiggy", "1234", "401234567890", PayMode.UPI),
         Case("AD-HDFCBK", "Money Received - INR 2,500.00 in your A/c XX1234 on 12-01-24 from VPA ramesh.k@okaxis (UPI Ref No 401234567891). Avl bal: INR 12,340.50",
             250000, TxnType.CREDIT, "Ramesh K", "1234", "401234567891", PayMode.UPI),
         Case("JD-ICICIB", "ICICI Bank Acct XX123 debited for Rs 250.00 on 12-Jan-24; ZOMATO credited. UPI:401234567892. Call 18002662 for dispute. SMS BLOCK 123 to 9215676766.",

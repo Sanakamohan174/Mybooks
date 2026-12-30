@@ -6,7 +6,9 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Groups
@@ -76,7 +78,7 @@ fun AppRoot(vm: AppViewModel, onAskSms: () -> Unit) {
                 }
             } else {
                 Scaffold(snackbarHost = { SnackbarHost(snack) }, containerColor = MaterialTheme.colorScheme.background) { pad ->
-                    Box(Modifier.padding(pad)) {
+                    Box(Modifier.padding(pad).consumeWindowInsets(pad).imePadding()) {
                         when (screen) {
                             is Screen.TxnDetail -> TxnDetailScreen(vm, data, screen.id)
                             is Screen.EditTxn -> EditTxnScreen(vm, data, screen.id)

@@ -89,10 +89,11 @@ object SmsParser {
         val amount = findAmount(text) ?: return null
         if (amount <= 0 || amount > 10_000_000_00L) return null // over 1 crore is almost surely a misread
 
-        val mode = detectMode(lower)
+        val ref = refRx.firstNotNullOfOrNull { it.find(text)?.groupValues?.get(1) }
+        // UPI reference numbers (RRN) are 12 digits; "Sent Rs.. From HDFC Bank A/C .. To .. Ref 4012.." is a UPI text without the word UPI.
+        val mode = detectMode(lower).let { m -> if (m == PayMode.OTHER && ref?.length == 12) PayMode.UPI else m }
         val account = accountRx.firstNotNullOfOrNull { it.find(text)?.groupValues?.get(1) }
             ?.let { it.takeLast(4) }
-        val ref = refRx.firstNotNullOfOrNull { it.find(text)?.groupValues?.get(1) }
         val merchant = findMerchant(text, type, mode)
         val bank = detectBank(sender.lowercase(Locale.ROOT) + " " + lower)
         return ParsedSms(amount, type, merchant, mode, account, ref, bank)

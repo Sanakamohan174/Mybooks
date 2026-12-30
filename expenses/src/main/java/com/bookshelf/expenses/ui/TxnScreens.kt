@@ -165,7 +165,10 @@ fun TxnDetailScreen(vm: AppViewModel, data: AppData, id: String) {
             }
             SectionCard {
                 InfoRow("Category", t.category) { catDialog = true }
-                InfoRow("Paid by", listOfNotNull(t.mode.label, t.account?.let { "a/c ··$it" }).joinToString(" · "))
+                InfoRow(
+                    if (t.type == TxnType.DEBIT) "Paid by" else "Received in",
+                    listOfNotNull(t.mode.takeIf { it != PayMode.OTHER || t.account == null }?.label, t.account?.let { "a/c ··$it" }).joinToString(" · "),
+                )
                 if (t.ref != null) InfoRow("Reference", t.ref)
                 if (t.note.isNotBlank()) InfoRow("Note", t.note)
                 if (t.myShareOverride != null) InfoRow("Your share", Money.format(t.myShareOverride))

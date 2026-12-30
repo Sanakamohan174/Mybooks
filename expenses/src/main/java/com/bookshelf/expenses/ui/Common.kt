@@ -113,6 +113,8 @@ fun BackBar(title: String, onBack: () -> Unit, actions: @Composable () -> Unit =
         navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
         actions = { actions() },
         colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+        // The screen's Scaffold already leaves room for the status bar.
+        windowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
     )
 }
 

@@ -44,13 +44,17 @@ class DeviceTest {
         Thread.sleep(900)
     }
 
-    private fun click(text: String, timeout: Long = 8000) {
-        val o = device.wait(Until.findObject(By.text(text)), timeout)
-        assertNotNull("not on screen: $text", o)
-        o.click()
-        device.waitForIdle()
-        Thread.sleep(500)
+    /** Clicks the first match; Compose may redraw between finding and clicking, so try again on a stale object. */
+    private fun clickBy(sel: androidx.test.uiautomator.BySelector, what: String, timeout: Long) {
+        repeat(4) {
+            val o = device.wait(Until.findObject(sel), timeout)
+            assertNotNull("not on screen: $what", o)
+            try { o.click(); device.waitForIdle(); Thread.sleep(500); return } catch (_: androidx.test.uiautomator.StaleObjectException) { Thread.sleep(400) }
+        }
+        throw AssertionError("kept changing under the click: $what")
     }
+
+    private fun click(text: String, timeout: Long = 8000) = clickBy(By.text(text), text, timeout)
 
     /** Finds [text], scrolling the screen up a few times if it is below the fold. */
     private fun clickScrolling(text: String) {
@@ -63,13 +67,7 @@ class DeviceTest {
         throw AssertionError("not on screen even after scrolling: $text")
     }
 
-    private fun clickContains(text: String, timeout: Long = 8000) {
-        val o = device.wait(Until.findObject(By.textContains(text)), timeout)
-        assertNotNull("not on screen: $text", o)
-        o.click()
-        device.waitForIdle()
-        Thread.sleep(500)
-    }
+    private fun clickContains(text: String, timeout: Long = 8000) = clickBy(By.textContains(text), text, timeout)
 
     private fun see(text: String, timeout: Long = 8000) =
         assertNotNull("not on screen: $text", device.wait(Until.findObject(By.textContains(text)), timeout))
@@ -147,6 +145,18 @@ class DeviceTest {
         click("Home")
         clickContains("Add expense")
         see("Amount")
+        val fields = device.wait(Until.findObjects(By.clazz("android.widget.EditText")), 5000)
+        assertTrue("edit fields: ${fields?.size}", fields != null && fields.size >= 2)
+        fields!![0].text = "250"
+        fields[1].text = "Chai with team"
+        device.pressBack() // close the keyboard
+        Thread.sleep(500)
         shot("10-add-expense")
+        clickScrolling("Save")
+        Thread.sleep(800)
+        val manual = repo.current.txns.firstOrNull { it.merchant == "Chai with team" }
+        assertNotNull("manual expense not saved", manual)
+        assertEquals(25000L, manual!!.amount)
+        shot("11-home-after-add")
     }
 }
