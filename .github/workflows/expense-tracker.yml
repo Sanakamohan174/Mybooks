@@ -1,0 +1,122 @@
+name: Build Expense Tracker
+
+on:
+  push:
+  workflow_dispatch:
+
+# A newer push replaces a build still running for the same branch.
+concurrency:
+  group: expense-tracker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Decode signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.BOOKSHELF_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/bookshelf-release.jks"
+            echo "BOOKSHELF_KEYSTORE_FILE=$RUNNER_TEMP/bookshelf-release.jks" >> "$GITHUB_ENV"
+            echo "Signing with the release key."
+          else
+            echo "No signing key secrets set; signing with the debug key."
+          fi
+      - name: Unit tests
+        run: |
+          chmod +x gradlew
+          ./gradlew :expenses:testReleaseUnitTest --stacktrace
+      - name: Build release APK
+        env:
+          BOOKSHELF_KEYSTORE_PASSWORD: ${{ secrets.BOOKSHELF_KEYSTORE_PASSWORD }}
+          BOOKSHELF_KEY_ALIAS: ${{ secrets.BOOKSHELF_KEY_ALIAS }}
+          BOOKSHELF_KEY_PASSWORD: ${{ secrets.BOOKSHELF_KEY_PASSWORD }}
+        run: |
+          ./gradlew :expenses:assembleRelease --stacktrace
+          ls -la expenses/build/outputs/apk/release/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ExpenseTracker-unit-test-report
+          path: expenses/build/reports/tests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ExpenseTracker-apk
+          path: expenses/build/outputs/apk/release/*.apk
+
+  device-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Enable KVM for the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Build the app and its device tests
+        run: |
+          chmod +x gradlew
+          ./gradlew :expenses:assembleDebug :expenses:assembleDebugAndroidTest --stacktrace
+      - name: Run device tests on an Android 14 emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 4
+          ram-size: 4096M
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-boot-anim -camera-back none
+          script: bash tools/expenses-ci/run-device-tests.sh
+      - name: Print results and screenshots
+        if: always()
+        run: |
+          python3 -m pip install --quiet pillow || true
+          python3 tools/expenses-ci/print_results.py
+
+  publish:
+    needs: [build, device-test]
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/claude/project-thread-ksa1uz'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # lets the build publish the APK to its GitHub Release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ExpenseTracker-apk
+          path: apk
+      - name: Publish APK to the expense-tracker release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la apk
+          cp apk/*.apk ExpenseTracker.apk
+          tag="expense-tracker"
+          notes="Tap ExpenseTracker.apk below to download and install SpendSplit (expenses from bank texts + bill splitting). Build ${{ github.run_number }}, from commit ${{ github.sha }}."
+          # One fixed release, never marked "latest", so BookShelf's download link keeps working.
+          if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$tag" ExpenseTracker.apk --clobber --repo "${{ github.repository }}"
+            gh release edit "$tag" --notes "$notes" --latest=false --repo "${{ github.repository }}"
+          else
+            gh release create "$tag" ExpenseTracker.apk \
+              --repo "${{ github.repository }}" \
+              --target "${{ github.sha }}" \
+              --title "SpendSplit (expense tracker and bill splitting)" \
+              --notes "$notes" \
+              --latest=false
+          fi

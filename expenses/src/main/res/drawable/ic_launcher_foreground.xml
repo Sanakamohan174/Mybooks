@@ -1,0 +1,11 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- a receipt split down the middle -->
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M36,30 L52,30 L52,78 L48,75 L44,78 L40,75 L36,78 Z" />
+    <path android:fillColor="#D7F5EA"
+        android:pathData="M56,30 L72,30 L72,78 L68,75 L64,78 L60,75 L56,78 Z" />
+    <path android:fillColor="#0F9D74"
+        android:pathData="M39,38 L49,38 L49,41 L39,41 Z M39,45 L49,45 L49,48 L39,48 Z M39,52 L46,52 L46,55 L39,55 Z M59,38 L69,38 L69,41 L59,41 Z M59,45 L69,45 L69,48 L59,48 Z M59,52 L66,52 L66,55 L59,55 Z" />
+</vector>
