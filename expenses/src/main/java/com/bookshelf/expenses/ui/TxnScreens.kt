@@ -100,7 +100,7 @@ fun ExpensesScreen(vm: AppViewModel, data: AppData) {
         LazyColumn(contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 96.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Expenses", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    Text("Expenses", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, modifier = Modifier.weight(1f))
                     MonthSwitcher(vm.month, { vm.month = it })
                 }
             }

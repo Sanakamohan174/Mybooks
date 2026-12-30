@@ -29,9 +29,10 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 
 @Composable
-fun AppRoot(vm: AppViewModel, onAskSms: () -> Unit) {
+fun AppRoot(vm: AppViewModel, onAskSms: () -> Unit, onOpenSettings: () -> Unit = {}) {
     val data by vm.data.collectAsState()
     val snack = remember { SnackbarHostState() }
     LaunchedEffect(vm.message) {
@@ -40,6 +41,7 @@ fun AppRoot(vm: AppViewModel, onAskSms: () -> Unit) {
     BackHandler(enabled = vm.stack.isNotEmpty() || vm.tab != Tab.HOME) {
         if (!vm.back()) vm.tab = Tab.HOME
     }
+    if (vm.smsHelp) SmsHelpDialog(onOpen = { onOpenSettings() }, onDismiss = { vm.smsHelp = false })
     val top = vm.stack.lastOrNull()
     Box(Modifier.fillMaxSize()) {
         AnimatedContent(top, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "screen") { screen ->
@@ -95,4 +97,24 @@ fun AppRoot(vm: AppViewModel, onAskSms: () -> Unit) {
             }
         }
     }
+}
+
+/** Steps to allow SMS by hand: Android blocks the normal prompt for apps installed from an APK (restricted settings). */
+@Composable
+fun SmsHelpDialog(onOpen: () -> Unit, onDismiss: () -> Unit) {
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Allow SMS in the phone's settings") },
+        text = {
+            androidx.compose.foundation.layout.Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
+                Text("Android didn't show the permission prompt. Apps installed from an APK need one extra step:")
+                Text("1. Tap \"Open app settings\" below.")
+                Text("2. On the App info page, tap ⋮ (top right) and choose \"Allow restricted settings\". Confirm with your PIN or fingerprint. If you don't see it, skip this step.")
+                Text("3. Open Permissions, then SMS (on some phones \"Messages\"), and choose Allow.")
+                Text("4. Come back to SpendSplit. It reads your bank texts straight away.")
+            }
+        },
+        confirmButton = { androidx.compose.material3.TextButton(onOpen) { Text("Open app settings") } },
+        dismissButton = { androidx.compose.material3.TextButton(onDismiss) { Text("Not now") } },
+    )
 }

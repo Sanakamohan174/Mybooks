@@ -123,7 +123,7 @@ fun MonthSwitcher(month: Int, onChange: (Int) -> Unit, modifier: Modifier = Modi
     val now = Months.of(System.currentTimeMillis())
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         IconButton(onClick = { onChange(month - 1) }) { Icon(Icons.Filled.ChevronLeft, "Previous month") }
-        Text(Months.label(month), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        Text(Months.label(month), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
         IconButton(onClick = { onChange(month + 1) }, enabled = month < now) { Icon(Icons.Filled.ChevronRight, "Next month") }
     }
 }

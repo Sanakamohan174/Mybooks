@@ -71,8 +71,7 @@ fun SettingsScreen(vm: AppViewModel, data: AppData, onAskSms: () -> Unit) {
             Spacer(Modifier.height(8.dp))
             if (!hasSms) {
                 Button(onClick = onAskSms, modifier = Modifier.fillMaxWidth()) { Text("Allow reading bank texts") }
-                Text("If Android stops asking, allow SMS for SpendSplit in Settings > Apps > SpendSplit > Permissions.",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(onClick = { vm.smsHelp = true }) { Text("No prompt appears? See the steps") }
             }
             ToggleRow("Read new bank texts", "Add expenses as texts arrive.", s.smsEnabled) { v -> vm.settings { it.copy(smsEnabled = v) } }
             ToggleRow("Add automatically", "Off: new texts wait in Review until you add them.", s.autoAdd) { v -> vm.settings { it.copy(autoAdd = v) } }
@@ -99,7 +98,7 @@ fun SettingsScreen(vm: AppViewModel, data: AppData, onAskSms: () -> Unit) {
 
         SectionCard {
             Text("Your data", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Text("${data.txns.size} transactions, ${data.people.size} friends, ${data.groups.count { !it.direct }} groups",
+            Text("${data.txns.size} transactions, ${data.people.size} friends, ${data.groups.count { !it.direct }.let { if (it == 1) "1 group" else "$it groups" }}",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(8.dp))
             OutlinedButton(onClick = {

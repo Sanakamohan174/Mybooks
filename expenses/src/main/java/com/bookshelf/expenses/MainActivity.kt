@@ -3,7 +3,9 @@ package com.bookshelf.expenses
 import android.Manifest
 import android.content.Intent
 import android.os.Build
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -24,13 +26,24 @@ class MainActivity : ComponentActivity() {
         if (res[Manifest.permission.READ_SMS] == true) {
             vm.scan(90)
             askNotifications()
+        } else if (!shouldShowRequestPermissionRationale(Manifest.permission.READ_SMS)) {
+            // Android did not ask, or "don't ask again" was chosen. Sideloaded apps on Android 13+ also land here:
+            // SMS is a "restricted setting" until it is allowed on the App info page. Show the steps.
+            vm.smsHelp = true
         } else {
-            vm.message = "No problem. You can still add expenses by hand, and allow texts later in Settings."
+            vm.message = "SpendSplit can't read bank texts yet. Tap \"Allow reading bank texts\" to try again."
         }
     }
     private val notifPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     fun askSms() = smsPermission.launch(arrayOf(Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS))
+
+    /** The App info page, where SMS can be allowed by hand (and restricted settings unlocked). */
+    fun openAppSettings() {
+        val i = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { startActivity(i) }.onFailure { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+    }
 
     private fun askNotifications() {
         if (Build.VERSION.SDK_INT >= 33) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -40,7 +53,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         handle(intent)
-        setContent { AppTheme { AppRoot(vm, onAskSms = ::askSms) } }
+        setContent { AppTheme { AppRoot(vm, onAskSms = ::askSms, onOpenSettings = ::openAppSettings) } }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -52,7 +65,13 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         // Pick up texts that arrived while the app was closed and the receiver could not run (or was off).
         val d = vm.repo.current
-        if (d.settings.smsEnabled && SmsReader.hasPermission(this) && d.lastScan > 0) {
+        if (SmsReader.hasPermission(this) && d.lastScan == 0L) {
+            // Allowed in the phone's settings (not in our dialog): first look at the inbox now.
+            vm.smsHelp = false
+            vm.settings { it.copy(onboarded = true, smsEnabled = true) }
+            vm.scan(90)
+            askNotifications()
+        } else if (d.settings.smsEnabled && SmsReader.hasPermission(this) && d.lastScan > 0) {
             val days = ((System.currentTimeMillis() - d.lastScan) / 86_400_000L + 2).toInt().coerceIn(2, 400)
             vm.scan(days) { vm.message = null }
         }

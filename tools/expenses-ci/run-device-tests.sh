@@ -24,10 +24,17 @@ adb shell content query --uri content://sms/inbox --projection address:body | he
 
 adb shell am instrument -w -r -e class $P.DeviceTest $P.test/$R > ci-out/instrument.txt 2>&1
 cat ci-out/instrument.txt | tail -80
+# Step 3: SMS refused for good (as for a sideloaded app with restricted settings) -> Allow shows the steps.
+adb shell pm revoke $P android.permission.READ_SMS || true
+adb shell pm revoke $P android.permission.RECEIVE_SMS || true
+adb shell pm set-permission-flags $P android.permission.READ_SMS user-fixed || true
+adb shell pm set-permission-flags $P android.permission.RECEIVE_SMS user-fixed || true
+adb shell am instrument -w -r -e class $P.SmsHelpTest $P.test/$R > ci-out/instrument-help.txt 2>&1
+tail -30 ci-out/instrument-help.txt
 adb shell ls /data/local/tmp/spendsplit-ci || true
 mkdir -p ci-out/screens && adb pull /data/local/tmp/spendsplit-ci ci-out/screens/ || true
 adb logcat -d -v time > ci-out/logcat-full.txt || true
 grep -E "SpendSplitTest|ExpenseSms|ExpenseRepo|AndroidRuntime|FATAL" ci-out/logcat-full.txt | tail -300 > ci-out/logcat-filtered.txt || true
-if grep -q "^OK (" ci-out/instrument.txt; then echo "device tests passed"; exit 0; fi
+if grep -q "^OK (" ci-out/instrument.txt && grep -q "^OK (" ci-out/instrument-help.txt; then echo "device tests passed"; exit 0; fi
 echo "device tests FAILED"
 exit 1

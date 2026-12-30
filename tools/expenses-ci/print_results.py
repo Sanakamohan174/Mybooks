@@ -5,7 +5,7 @@ import io
 import os
 
 out = "ci-out"
-for name in ["prepare.txt", "inbox.txt", "instrument.txt", "logcat-filtered.txt"]:
+for name in ["prepare.txt", "inbox.txt", "instrument.txt", "instrument-help.txt", "logcat-filtered.txt"]:
     p = os.path.join(out, name)
     if os.path.exists(p):
         print(f"====={name}=====")

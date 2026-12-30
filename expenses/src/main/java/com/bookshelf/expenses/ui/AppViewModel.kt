@@ -48,6 +48,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var scanning by mutableStateOf(false)
         private set
     var message by mutableStateOf<String?>(null)
+    /** Shows the steps for allowing SMS by hand in the phone's settings. */
+    var smsHelp by mutableStateOf(false)
 
     fun open(s: Screen) { stack.add(s) }
     fun back(): Boolean = if (stack.isEmpty()) false else { stack.removeAt(stack.lastIndex); true }

@@ -60,7 +60,7 @@ fun HomeScreen(vm: AppViewModel, data: AppData, onAskSms: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("SpendSplit", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    Text("SpendSplit", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, modifier = Modifier.weight(1f))
                     MonthSwitcher(vm.month, { vm.month = it })
                 }
             }
