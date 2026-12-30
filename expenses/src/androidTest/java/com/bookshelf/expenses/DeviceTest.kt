@@ -149,7 +149,6 @@ class DeviceTest {
         assertTrue("edit fields: ${fields?.size}", fields != null && fields.size >= 2)
         fields!![0].text = "250"
         fields[1].text = "Chai with team"
-        device.pressBack() // close the keyboard
         Thread.sleep(500)
         shot("10-add-expense")
         clickScrolling("Save")
